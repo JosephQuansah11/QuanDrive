@@ -49,6 +49,8 @@ export interface VehiclePhysicsState {
   headlightMode: HeadlightMode;
   wipersOn: boolean;
   wiperPhase: number;
+  windshieldBuildup: number;
+  windshieldKind: 'none' | 'rain' | 'snow' | 'fog';
   blinker: BlinkerState;
   blinkerTimer: number;
   blinkerLit: boolean;
@@ -57,6 +59,10 @@ export interface VehiclePhysicsState {
   shiftHintTimer: number;
   fuelPct: number;
   restPct: number;
+  handbrakeLocked: boolean;
+  speedLimitHold: boolean;
+  speedLimitTargetKmh: number | null;
+  accelMode: 'manual' | 'rapid' | 'limit_hold';
   impactTimer: number;
   impactIntensity: number;
   impactPitchKick: number;
@@ -102,6 +108,8 @@ export function createInitialPhysicsState(
     headlightMode: 'low',
     wipersOn: false,
     wiperPhase: 0,
+    windshieldBuildup: 0,
+    windshieldKind: 'none',
     blinker: 'off',
     blinkerTimer: 0,
     blinkerLit: false,
@@ -110,6 +118,10 @@ export function createInitialPhysicsState(
     shiftHintTimer: 0,
     fuelPct: 78,
     restPct: 84,
+    handbrakeLocked: false,
+    speedLimitHold: false,
+    speedLimitTargetKmh: null,
+    accelMode: 'manual',
     impactTimer: 0,
     impactIntensity: 0,
     impactPitchKick: 0,
@@ -231,11 +243,11 @@ export function shiftDown(
   return { shifted: false, clean: true, message: null };
 }
 
-export function igniteEngine(state: VehiclePhysicsState, config: CarCustomization) {
+export function igniteEngine(state: VehiclePhysicsState, config: CarCustomization): boolean {
   if (state.fuelPct <= 0.1) {
     state.shiftHint = 'Tank Empty! Pull into a Fuel Station or Reset';
     state.shiftHintTimer = 3.2;
-    return;
+    return false;
   }
   const spec = CHASSIS_SPECS[config.chassis];
   state.engineRunning = true;
@@ -244,7 +256,54 @@ export function igniteEngine(state: VehiclePhysicsState, config: CarCustomizatio
   state.rpm = spec.idleRpm + 450;
   state.engineShake = 0;
   state.engineStrainReason = 'none';
-  state.shiftHint = null;
+  if (state.handbrakeLocked) {
+    state.shiftHint = 'Engine Started · Handbrake Engaged (Press Space to Release)';
+    state.shiftHintTimer = 3.2;
+  } else {
+    state.shiftHint = null;
+    state.shiftHintTimer = 0;
+  }
+  return true;
+}
+
+export function toggleIgnition(
+  state: VehiclePhysicsState,
+  config: CarCustomization
+): 'started' | 'stopped' | 'blocked_not_neutral' | 'no_fuel' {
+  if (state.engineRunning && !state.stalled) {
+    if (state.gear !== 'N') {
+      state.shiftHint = 'Shift to Neutral (N) before stopping engine with I';
+      state.shiftHintTimer = 2.6;
+      return 'blocked_not_neutral';
+    }
+    state.engineRunning = false;
+    state.stalled = false;
+    state.stallTimer = 0;
+    state.engineShake = 0;
+    state.engineStrainReason = 'none';
+    state.handbrakeLocked = true;
+    state.speedLimitHold = false;
+    state.speedLimitTargetKmh = null;
+    state.accelMode = 'manual';
+    state.shiftHint = 'Engine Stopped · Handbrake Engaged Automatically';
+    state.shiftHintTimer = 3.4;
+    return 'stopped';
+  }
+
+  return igniteEngine(state, config) ? 'started' : 'no_fuel';
+}
+
+export function toggleHandbrakeLock(state: VehiclePhysicsState): boolean {
+  state.handbrakeLocked = !state.handbrakeLocked;
+  if (state.handbrakeLocked) {
+    state.speedLimitHold = false;
+    state.speedLimitTargetKmh = null;
+    state.shiftHint = 'Handbrake Engaged (Press Space to Release)';
+  } else {
+    state.shiftHint = 'Handbrake Released';
+  }
+  state.shiftHintTimer = 2.0;
+  return state.handbrakeLocked;
 }
 
 export function toggleBlinker(state: VehiclePhysicsState, mode: 'left' | 'right' | 'hazard') {
@@ -386,6 +445,31 @@ export function stepVehiclePhysics(
       ? spec.idleRpm
       : Math.max(0, (vForward / spec.wheelRadius) * (60 / (2 * Math.PI)) * totalRatio);
 
+  const handbrakeEngaged = input.handbrake || state.handbrakeLocked;
+  state.accelMode = state.speedLimitHold ? 'limit_hold' : input.accelMode;
+
+  if (
+    handbrakeEngaged ||
+    input.brake > 0.08 ||
+    !state.engineRunning ||
+    state.stalled ||
+    state.gear === 'N' ||
+    state.gear === 'R'
+  ) {
+    if (state.speedLimitHold) {
+      state.speedLimitHold = false;
+      state.speedLimitTargetKmh = null;
+    }
+  }
+
+  // Smooth nonlinear throttle shaping so brief presses build smoothly while long-press surges rapidly
+  const shapedThrottle =
+    input.accelMode === 'rapid'
+      ? Math.min(1, input.throttle * 1.08)
+      : state.speedLimitHold
+        ? input.throttle
+        : Math.pow(Math.max(0, input.throttle), 1.45);
+
   if (state.stalled && effectiveClutch > 0.45 && input.throttle > 0.25) {
     igniteEngine(state, config);
   }
@@ -395,6 +479,17 @@ export function stepVehiclePhysics(
   let strainReason: 'none' | 'stalling' | 'overrev' = 'none';
 
   if (state.engineRunning && !state.stalled) {
+    if (
+      state.handbrakeLocked &&
+      state.gear !== 'N' &&
+      input.throttle > 0.2 &&
+      clutchEngage > 0.3 &&
+      state.shiftHintTimer <= 0.2
+    ) {
+      state.shiftHint = 'Handbrake Engaged! Press Space or Click Brake to Release';
+      state.shiftHintTimer = 2.0;
+    }
+
     const torqueFactor = getTorqueCurveFactor(state.rpm, spec.idleRpm, spec.redlineRpm);
 
     const idleCreepTargetMs =
@@ -404,12 +499,12 @@ export function stepVehiclePhysics(
       state.gear !== 'N' &&
       inHalfClutchBite &&
       input.brake < 0.1 &&
-      !input.handbrake &&
+      !handbrakeEngaged &&
       (state.gear === 'R' ? vForward > idleCreepTargetMs : vForward < idleCreepTargetMs);
 
     const engineBrakeRatio =
-      Math.abs(vForward) > Math.abs(idleCreepTargetMs) + 0.8 && input.throttle < 0.04
-        ? -0.14 * (1 - input.throttle)
+      Math.abs(vForward) > Math.abs(idleCreepTargetMs) + 0.8 && shapedThrottle < 0.04
+        ? -0.14 * (1 - shapedThrottle)
         : 0;
 
     const idleGovernorBoost = needsIdleCreep
@@ -418,15 +513,16 @@ export function stepVehiclePhysics(
 
     const netThrottleFactor = Math.max(
       engineBrakeRatio,
-      input.throttle * 0.96 + idleGovernorBoost
+      shapedThrottle * 0.94 + idleGovernorBoost
     );
 
     const engineTorque = spec.peakTorqueNm * torqueFactor * netThrottleFactor;
 
     const freeRevTarget =
-      spec.idleRpm + input.throttle * (spec.redlineRpm - spec.idleRpm + 240);
+      spec.idleRpm + shapedThrottle * (spec.redlineRpm - spec.idleRpm + 220);
 
-    const flywheelRate = input.throttle > 0.05 ? 6.5 : 3.2;
+    const flywheelRate =
+      input.accelMode === 'rapid' ? 8.2 : shapedThrottle > 0.05 ? 4.8 : 3.2;
     let nextRpm = state.rpm + (freeRevTarget - state.rpm) * Math.min(1, flywheelRate * dt);
 
     if (state.gear !== 'N' && clutchEngage > 0.02) {
@@ -437,11 +533,11 @@ export function stepVehiclePhysics(
 
       const slipBoost = Math.max(0, Math.min(1.15, (state.rpm - coupledEngineRpm) / 2200));
       const effectiveEngineTorque =
-        input.throttle > 0.05
-          ? Math.max(engineTorque, spec.peakTorqueNm * 0.45 * slipBoost * input.throttle)
+        shapedThrottle > 0.04
+          ? Math.max(engineTorque, spec.peakTorqueNm * 0.42 * slipBoost * shapedThrottle)
           : engineTorque;
 
-      driveTorqueWheel = effectiveEngineTorque * totalRatio * clutchEngage * 0.94;
+      driveTorqueWheel = effectiveEngineTorque * totalRatio * clutchEngage * 0.92;
     }
 
     if (nextRpm > spec.redlineRpm) {
@@ -561,10 +657,10 @@ export function stepVehiclePhysics(
 
   const maxBrakeForce = spec.massKg * 11.2 * totalGrip;
   const brakeMagnitude =
-    input.brake * maxBrakeForce + (input.handbrake ? maxBrakeForce * 0.75 : 0);
+    input.brake * maxBrakeForce + (handbrakeEngaged ? maxBrakeForce * 0.82 : 0);
 
   let brakeForce = 0;
-  if (Math.abs(vForward) > 0.12) {
+  if (Math.abs(vForward) > 0.08) {
     brakeForce = -Math.sign(vForward) * brakeMagnitude;
   }
 
@@ -591,9 +687,9 @@ export function stepVehiclePhysics(
   let nextVForward = vForward + axLocal * dt;
 
   if (
-    (input.brake > 0.1 || input.handbrake) &&
-    Math.abs(vForward) < 0.8 &&
-    Math.abs(clampedDriveForce) < brakeMagnitude * 0.8
+    (input.brake > 0.1 || handbrakeEngaged) &&
+    Math.abs(vForward) < (handbrakeEngaged ? 1.35 : 0.8) &&
+    Math.abs(clampedDriveForce) < brakeMagnitude * 0.92
   ) {
     nextVForward = 0;
   }
@@ -602,7 +698,7 @@ export function stepVehiclePhysics(
     (spec.drivetrain === 'AWD' ? 9.5 : 8.6) *
     totalGrip *
     (0.85 + config.suspensionStiffness * 0.15) *
-    (input.handbrake ? 0.38 : 1.0);
+    (handbrakeEngaged ? 0.38 : 1.0);
 
   let nextVLateral = vLateral;
   let nextHeading = state.heading;
@@ -643,7 +739,7 @@ export function stepVehiclePhysics(
 
   const latSlip = Math.min(1.5, Math.abs(nextVLateral) / 6.5);
   const powerSlip = Math.abs(driveForce) > maxTireLongForce * 0.92 ? 0.45 : 0;
-  state.wheelSlip = Math.max(latSlip, powerSlip, input.handbrake && speedMs > 3 ? 0.8 : 0);
+  state.wheelSlip = Math.max(latSlip, powerSlip, handbrakeEngaged && speedMs > 3 ? 0.8 : 0);
 
   const longAccel = (nextVForward - vForward) / Math.max(0.001, dt);
   const latAccel = nextVForward * state.yawRate;
@@ -667,6 +763,56 @@ export function stepVehiclePhysics(
     state.wiperPhase += dt * 3.8;
   } else if (state.wiperPhase > 0.01) {
     state.wiperPhase = Math.max(0, state.wiperPhase - dt * 4);
+  }
+
+  // Windshield weather buildup when proper tools (Wipers / Lights / Fog beams) aren't engaged
+  if (weather === 'rain') {
+    state.windshieldKind = 'rain';
+    if (!state.wipersOn) {
+      const rate = 0.14 + Math.min(0.08, speedMs * 0.003);
+      state.windshieldBuildup = Math.min(1, state.windshieldBuildup + rate * dt);
+    } else {
+      state.windshieldBuildup = Math.max(0.03, state.windshieldBuildup - 0.62 * dt);
+    }
+  } else if (weather === 'snow') {
+    state.windshieldKind = 'snow';
+    if (!state.wipersOn) {
+      const rate = 0.12 + Math.min(0.07, speedMs * 0.0025);
+      state.windshieldBuildup = Math.min(1, state.windshieldBuildup + rate * dt);
+    } else if (state.headlightMode === 'off') {
+      // Wipers alone without lights/defrost leave a slushy frost haze
+      if (state.windshieldBuildup < 0.42) {
+        state.windshieldBuildup = Math.min(0.42, state.windshieldBuildup + 0.08 * dt);
+      } else {
+        state.windshieldBuildup = Math.max(0.42, state.windshieldBuildup - 0.35 * dt);
+      }
+    } else {
+      state.windshieldBuildup = Math.max(0.03, state.windshieldBuildup - 0.56 * dt);
+    }
+  } else if (weather === 'fog') {
+    state.windshieldKind = 'fog';
+    const hasFogBeams = state.headlightMode === 'high';
+    if (!hasFogBeams && !state.wipersOn) {
+      const cap = state.headlightMode === 'low' ? 0.86 : 1.0;
+      state.windshieldBuildup = Math.min(cap, state.windshieldBuildup + 0.12 * dt);
+    } else if (!hasFogBeams && state.wipersOn) {
+      // Wipers alone clear some condensation, but fog still clouds glass until High+Fog beam is ON
+      const cap = 0.48;
+      if (state.windshieldBuildup < cap) {
+        state.windshieldBuildup = Math.min(cap, state.windshieldBuildup + 0.07 * dt);
+      } else {
+        state.windshieldBuildup = Math.max(cap, state.windshieldBuildup - 0.35 * dt);
+      }
+    } else {
+      const clearRate = state.wipersOn ? 0.68 : 0.42;
+      state.windshieldBuildup = Math.max(0, state.windshieldBuildup - clearRate * dt);
+    }
+  } else {
+    const clearRate = state.wipersOn ? 0.72 : 0.34;
+    state.windshieldBuildup = Math.max(0, state.windshieldBuildup - clearRate * dt);
+    if (state.windshieldBuildup <= 0.01) {
+      state.windshieldKind = 'none';
+    }
   }
 
   if (speedMs > 1.0) {
@@ -702,6 +848,11 @@ export function extractTelemetry(
     gear: state.gear,
     engineRunning: state.engineRunning,
     stalled: state.stalled,
+    handbrakeLocked: state.handbrakeLocked,
+    handbrakeActive: input.handbrake || state.handbrakeLocked,
+    speedLimitHold: state.speedLimitHold,
+    speedLimitTargetKmh: state.speedLimitTargetKmh,
+    accelMode: state.speedLimitHold ? 'limit_hold' : state.accelMode,
     clutchBite,
     inBiteZone,
     throttle: input.throttle,
@@ -720,6 +871,9 @@ export function extractTelemetry(
     distanceMeters: state.distanceMeters,
     headlightMode: state.headlightMode,
     wipersOn: state.wipersOn,
+    wiperPhase: state.wiperPhase,
+    windshieldBuildup: state.windshieldBuildup,
+    windshieldKind: state.windshieldKind,
     blinker: state.blinker,
     blinkerLit: state.blinkerLit,
     fuelPct: Math.round(state.fuelPct),

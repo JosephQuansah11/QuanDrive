@@ -5,6 +5,7 @@ import { GarageModal } from './components/GarageModal';
 import { MapSelectorModal } from './components/MapSelectorModal';
 import { PedalsAndShifter } from './components/PedalsAndShifter';
 import { SimCommandBridge, SimulatorCanvas } from './components/SimulatorCanvas';
+import { WindshieldOverlay } from './components/WindshieldOverlay';
 import { audioEngine } from './sim/audio';
 import {
   CHASSIS_SPECS,
@@ -127,6 +128,11 @@ export default function App() {
     gear: 'N',
     engineRunning: true,
     stalled: false,
+    handbrakeLocked: false,
+    handbrakeActive: false,
+    speedLimitHold: false,
+    speedLimitTargetKmh: null,
+    accelMode: 'manual',
     clutchBite: 0,
     inBiteZone: false,
     throttle: 0,
@@ -145,6 +151,9 @@ export default function App() {
     distanceMeters: 0,
     headlightMode: 'low',
     wipersOn: false,
+    wiperPhase: 0,
+    windshieldBuildup: 0,
+    windshieldKind: 'none',
     blinker: 'off',
     blinkerLit: false,
     fuelPct: 78,
@@ -528,6 +537,19 @@ export default function App() {
         bridgeRef={bridgeRef}
       />
 
+      {!showGarage && !showMaps && runOutcome === 'none' && (
+        <WindshieldOverlay
+          buildup={telemetry.windshieldBuildup}
+          kind={telemetry.windshieldKind}
+          weather={weather}
+          wipersOn={telemetry.wipersOn}
+          wiperPhase={telemetry.wiperPhase}
+          headlightMode={telemetry.headlightMode}
+          speedKmh={telemetry.speedKmh}
+          cameraMode={cameraMode}
+        />
+      )}
+
       {!showGarage && (
         <CockpitHUD
           mapDef={mapDef}
@@ -620,6 +642,7 @@ export default function App() {
           onToggleBlinker={(m) => bridgeRef.current?.toggleBlinker(m)}
           onTouchPedal={(p, v) => bridgeRef.current?.setTouchPedal(p, v)}
           onIgnite={() => bridgeRef.current?.ignite()}
+          onToggleHandbrake={() => bridgeRef.current?.toggleHandbrake()}
         />
       )}
 

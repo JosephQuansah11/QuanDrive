@@ -3,19 +3,20 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { audioEngine } from '../sim/audio';
 import { buildPlayerCar, PlayerCarRig } from '../sim/carBuilder';
-import { MAP_DEFINITIONS } from '../sim/constants';
 import {
   applyCollisionImpact,
   attemptGearShift,
   createInitialPhysicsState,
   extractTelemetry,
-  igniteEngine,
   shiftDown,
   shiftUp,
   stepVehiclePhysics,
   toggleBlinker,
+  toggleHandbrakeLock,
+  toggleIgnition,
   VehiclePhysicsState,
 } from '../sim/physics';
+import { CHASSIS_SPECS, MAP_DEFINITIONS } from '../sim/constants';
 import { buildWorld, getZoneAtS, WorldContext } from '../sim/worldBuilder';
 import {
   AccidentCategory,
@@ -37,6 +38,7 @@ export interface SimCommandBridge {
   shiftUp: () => void;
   shiftDown: () => void;
   ignite: () => void;
+  toggleHandbrake: () => void;
   resetCar: () => void;
   cycleHeadlights: () => void;
   toggleWipers: () => void;
@@ -203,10 +205,16 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
     clutch: 0,
     steer: 0,
     handbrake: false,
+    accelMode: 'manual',
     gamepadConnected: false,
     gamepadName: '',
   });
   const prevGamepadBtnsRef = useRef<boolean[]>([]);
+  const currentTrackSRef = useRef<number>(0);
+  const accelHoldTimeRef = useRef<number>(0);
+  const lastAccelTapMsRef = useRef<number>(0);
+  const justDoubleTappedRef = useRef<boolean>(false);
+  const spaceConsumedForUnlockRef = useRef<boolean>(false);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -351,9 +359,9 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
       startSample.point.z + startSample.right.z * (world.roadWidth * 0.22),
       startYaw
     );
-    physics.wipersOn = weatherRef.current === 'rain' || weatherRef.current === 'snow';
-    physics.headlightMode =
-      weatherRef.current === 'night' || weatherRef.current === 'fog' ? 'high' : 'low';
+    physics.wipersOn = false;
+    physics.headlightMode = weatherRef.current === 'night' ? 'high' : 'low';
+    currentTrackSRef.current = startSample.s;
 
     const carRig = buildPlayerCar(carConfigRef.current, isSoftwareGl);
     scene.add(carRig.root);
@@ -418,8 +426,22 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
         audioEngine.init();
         const refs = sceneRefs.current;
         if (!refs) return;
-        igniteEngine(refs.physics, carConfigRef.current);
-        audioEngine.playStarter();
+        const action = toggleIgnition(refs.physics, carConfigRef.current);
+        if (action === 'started') {
+          audioEngine.playStarter();
+        } else if (action === 'stopped') {
+          audioEngine.playEngineStop();
+          audioEngine.playHandbrakeClick(true);
+        } else if (action === 'blocked_not_neutral') {
+          audioEngine.playShiftClunk(false);
+        }
+      },
+      toggleHandbrake: () => {
+        audioEngine.init();
+        const refs = sceneRefs.current;
+        if (!refs) return;
+        const engaged = toggleHandbrakeLock(refs.physics);
+        audioEngine.playHandbrakeClick(engaged);
       },
       resetCar: () => {
         const refs = sceneRefs.current;
@@ -433,10 +455,12 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
           s0.point.z + s0.right.z * (refs.world.roadWidth * 0.22),
           yaw
         );
-        refs.physics.wipersOn =
-          weatherRef.current === 'rain' || weatherRef.current === 'snow';
-        refs.physics.headlightMode =
-          weatherRef.current === 'night' || weatherRef.current === 'fog' ? 'high' : 'low';
+        refs.physics.wipersOn = false;
+        refs.physics.headlightMode = weatherRef.current === 'night' ? 'high' : 'low';
+        currentTrackSRef.current = s0.s;
+        accelHoldTimeRef.current = 0;
+        lastAccelTapMsRef.current = 0;
+        justDoubleTappedRef.current = false;
       },
       cycleHeadlights: () => {
         const refs = sceneRefs.current;
@@ -527,8 +551,70 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
           } else if (code === 'KeyM') {
             onToggleMirrorsRef.current();
           } else if (code === 'KeyI') {
-            igniteEngine(refs.physics, carConfigRef.current);
-            audioEngine.playStarter();
+            const action = toggleIgnition(refs.physics, carConfigRef.current);
+            if (action === 'started') {
+              audioEngine.playStarter();
+            } else if (action === 'stopped') {
+              audioEngine.playEngineStop();
+              audioEngine.playHandbrakeClick(true);
+            } else if (action === 'blocked_not_neutral') {
+              audioEngine.playShiftClunk(false);
+            }
+          } else if (code === 'Space') {
+            const speedMsCur = Math.hypot(refs.physics.vx, refs.physics.vz);
+            if (refs.physics.handbrakeLocked) {
+              refs.physics.handbrakeLocked = false;
+              refs.physics.shiftHint = 'Handbrake Released';
+              refs.physics.shiftHintTimer = 1.6;
+              spaceConsumedForUnlockRef.current = true;
+              audioEngine.playHandbrakeClick(false);
+            } else if (speedMsCur < 2.4 || refs.physics.gear === 'N') {
+              refs.physics.handbrakeLocked = true;
+              refs.physics.speedLimitHold = false;
+              refs.physics.speedLimitTargetKmh = null;
+              refs.physics.shiftHint = 'Handbrake Engaged (Press Space to Release)';
+              refs.physics.shiftHintTimer = 1.8;
+              audioEngine.playHandbrakeClick(true);
+            }
+          } else if (code === 'KeyW' || code === 'ArrowUp') {
+            const nowMs = performance.now();
+            if (lastAccelTapMsRef.current > 0 && nowMs - lastAccelTapMsRef.current <= 380) {
+              lastAccelTapMsRef.current = 0;
+              justDoubleTappedRef.current = true;
+              if (!refs.physics.engineRunning || refs.physics.stalled) {
+                refs.physics.shiftHint = 'Start Engine (I) before maintaining speed limit';
+                refs.physics.shiftHintTimer = 2.4;
+              } else if (refs.physics.handbrakeLocked) {
+                refs.physics.shiftHint = 'Release Handbrake (Space) before Speed Limit Hold';
+                refs.physics.shiftHintTimer = 2.4;
+              } else if (refs.physics.gear === 'N' || refs.physics.gear === 'R') {
+                refs.physics.shiftHint = 'Shift into Gear (1-6) to maintain speed limit';
+                refs.physics.shiftHintTimer = 2.4;
+              } else if (refs.physics.speedLimitHold) {
+                refs.physics.speedLimitHold = false;
+                refs.physics.speedLimitTargetKmh = null;
+                refs.physics.shiftHint = 'Speed Limit Hold Off';
+                refs.physics.shiftHintTimer = 1.8;
+                audioEngine.playBlinkerTick(false);
+              } else {
+                const curZone = getZoneAtS(
+                  MAP_DEFINITIONS[mapIdRef.current].zones,
+                  currentTrackSRef.current
+                );
+                const curSpeedKmh = Math.round(
+                  Math.hypot(refs.physics.vx, refs.physics.vz) * 3.6
+                );
+                const limitKmh = curZone ? curZone.speedLimitKmh : Math.max(25, curSpeedKmh);
+                refs.physics.speedLimitHold = true;
+                refs.physics.speedLimitTargetKmh = limitKmh;
+                refs.physics.shiftHint = `Maintaining ${limitKmh} km/h Speed Limit (Brake or Double-Tap W/↑ to Cancel)`;
+                refs.physics.shiftHintTimer = 2.8;
+                audioEngine.playChime('checkpoint');
+              }
+            } else {
+              lastAccelTapMsRef.current = nowMs;
+              justDoubleTappedRef.current = false;
+            }
           } else if (code === 'KeyL') {
             const idx = HEADLIGHT_CYCLE.indexOf(refs.physics.headlightMode);
             refs.physics.headlightMode = HEADLIGHT_CYCLE[(idx + 1) % HEADLIGHT_CYCLE.length];
@@ -551,6 +637,15 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
 
     const onKeyUp = (e: KeyboardEvent) => {
       keysRef.current.delete(e.code);
+      if (e.code === 'Space') {
+        spaceConsumedForUnlockRef.current = false;
+      }
+      if (e.code === 'KeyW' || e.code === 'ArrowUp') {
+        if (!keysRef.current.has('KeyW') && !keysRef.current.has('ArrowUp')) {
+          accelHoldTimeRef.current = 0;
+          justDoubleTappedRef.current = false;
+        }
+      }
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -624,8 +719,34 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
       const keys = keysRef.current;
       const touch = touchPedalsRef.current;
       const inp = inputRef.current;
+      const refs = sceneRefs.current;
 
-      let kThrottle = keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0;
+      const accelKeyHeld = keys.has('KeyW') || keys.has('ArrowUp');
+      let kThrottle = 0;
+      let accelMode: 'manual' | 'rapid' | 'limit_hold' = 'manual';
+
+      if (accelKeyHeld) {
+        accelHoldTimeRef.current += dt;
+        const holdT = accelHoldTimeRef.current;
+        if (justDoubleTappedRef.current && holdT < 0.48) {
+          kThrottle = 0;
+        } else if (holdT < 0.42) {
+          // Gentle initial progressive build-up on tap / brief press
+          kThrottle = 0.14 + (holdT / 0.42) * 0.28;
+        } else {
+          // Long-press triggers rapid acceleration surge!
+          if (refs?.physics.speedLimitHold) {
+            refs.physics.speedLimitHold = false;
+            refs.physics.speedLimitTargetKmh = null;
+          }
+          const rapidT = Math.min(1, (holdT - 0.42) / 0.34);
+          kThrottle = 0.42 + rapidT * 0.58;
+          accelMode = 'rapid';
+        }
+      } else {
+        accelHoldTimeRef.current = 0;
+      }
+
       let kBrake = keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0;
       // Full Clutch (Shift / C) = 1.0; Half-Clutch Bite Hold (F) = 0.50!
       let kClutch =
@@ -638,7 +759,9 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
       let kSteer = 0;
       if (keys.has('KeyA') || keys.has('ArrowLeft')) kSteer -= 1;
       if (keys.has('KeyD') || keys.has('ArrowRight')) kSteer += 1;
-      let handbrake = keys.has('Space');
+      let handbrake =
+        (keys.has('Space') && !spaceConsumedForUnlockRef.current) ||
+        Boolean(refs?.physics.handbrakeLocked);
 
       let gpConnected = false;
       let gpName = '';
@@ -649,39 +772,51 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
         gpConnected = true;
         gpName = gp.id;
 
-        // Unlock WebAudio on first controller input
         if (gp.buttons.some((b) => b.pressed || b.value > 0.1)) {
           audioEngine.init();
         }
 
-        // Left Stick X steering with deadzone
         const rawSteer = gp.axes[0] || 0;
-        const axisSteer = Math.abs(rawSteer) > 0.08 ? Math.sign(rawSteer) * ((Math.abs(rawSteer) - 0.08) / 0.92) : 0;
+        const axisSteer =
+          Math.abs(rawSteer) > 0.08
+            ? Math.sign(rawSteer) * ((Math.abs(rawSteer) - 0.08) / 0.92)
+            : 0;
         if (Math.abs(axisSteer) > 0.01) kSteer = axisSteer;
 
-        // Analog triggers RT (7) / LT (6) + axis fallback for non-standard controllers
         const r2Btn = gp.buttons[7]?.value ?? 0;
         const l2Btn = gp.buttons[6]?.value ?? 0;
-        const axisGas = gp.mapping !== 'standard' && (gp.axes[5] ?? -1) > -0.9 ? (gp.axes[5] + 1) / 2 : 0;
-        const axisBrk = gp.mapping !== 'standard' && (gp.axes[2] ?? -1) > -0.9 ? (gp.axes[2] + 1) / 2 : 0;
+        const axisGas =
+          gp.mapping !== 'standard' && (gp.axes[5] ?? -1) > -0.9 ? (gp.axes[5] + 1) / 2 : 0;
+        const axisBrk =
+          gp.mapping !== 'standard' && (gp.axes[2] ?? -1) > -0.9 ? (gp.axes[2] + 1) / 2 : 0;
         const r2 = Math.max(r2Btn, axisGas);
         const l2 = Math.max(l2Btn, axisBrk);
 
-        // Full clutch on LB (4); analog clutch on Right Stick Y down (axes[3] > 0.12) or D-Pad Down (13) at 50% bite
         const l1 = gp.buttons[4]?.pressed ? 1 : 0;
         const rStickY = gp.axes[3] ?? 0;
         const analogClutch = rStickY > 0.12 ? Math.min(1, (rStickY - 0.12) / 0.88) : 0;
         const dpadBite = gp.buttons[13]?.pressed ? 0.5 : 0;
 
-        if (r2 > 0.04) kThrottle = Math.max(kThrottle, r2);
+        if (r2 > 0.04) {
+          kThrottle = Math.max(kThrottle, r2);
+          if (r2 > 0.82) accelMode = 'rapid';
+        }
         if (l2 > 0.04) kBrake = Math.max(kBrake, l2);
         kClutch = Math.max(kClutch, l1, analogClutch, dpadBite);
-        if (gp.buttons[2]?.pressed) handbrake = true;
 
         const prev = prevGamepadBtnsRef.current;
-        const refs = sceneRefs.current;
         const instantClutch = Math.max(kClutch, inp.clutch);
         if (refs) {
+          if (gp.buttons[2]?.pressed && !prev[2]) {
+            const speedCur = Math.hypot(refs.physics.vx, refs.physics.vz);
+            if (refs.physics.handbrakeLocked || speedCur < 2.4 || refs.physics.gear === 'N') {
+              const engaged = toggleHandbrakeLock(refs.physics);
+              audioEngine.playHandbrakeClick(engaged);
+            }
+          }
+          if (gp.buttons[2]?.pressed && !refs.physics.handbrakeLocked) {
+            handbrake = true;
+          }
           if (gp.buttons[1]?.pressed && !prev[1]) {
             const res = shiftUp(refs.physics, instantClutch, carConfigRef.current);
             if (res.shifted || !res.clean) audioEngine.playShiftClunk(res.clean);
@@ -701,8 +836,14 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
             onToggleMirrorsRef.current();
           }
           if (gp.buttons[9]?.pressed && !prev[9]) {
-            igniteEngine(refs.physics, carConfigRef.current);
-            audioEngine.playStarter();
+            const action = toggleIgnition(refs.physics, carConfigRef.current);
+            if (action === 'started') audioEngine.playStarter();
+            else if (action === 'stopped') {
+              audioEngine.playEngineStop();
+              audioEngine.playHandbrakeClick(true);
+            } else if (action === 'blocked_not_neutral') {
+              audioEngine.playShiftClunk(false);
+            }
           }
           if (gp.buttons[11]?.pressed && !prev[11]) {
             refs.physics.wipersOn = !refs.physics.wipersOn;
@@ -724,19 +865,62 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
         break;
       }
 
-      const targetThrottle = Math.max(kThrottle, touch.throttle);
-      const targetBrake = Math.max(kBrake, touch.brake);
+      let targetThrottle = Math.max(kThrottle, touch.throttle);
+      let targetBrake = Math.max(kBrake, touch.brake);
       const targetClutch = Math.max(kClutch, touch.clutch);
 
-      const pedalRate = Math.min(1, 14 * dt);
+      if (
+        refs?.physics.speedLimitHold &&
+        targetBrake < 0.08 &&
+        !handbrake &&
+        refs.physics.engineRunning &&
+        !refs.physics.stalled &&
+        refs.physics.gear !== 'N' &&
+        refs.physics.gear !== 'R'
+      ) {
+        const curZone = getZoneAtS(
+          MAP_DEFINITIONS[mapIdRef.current].zones,
+          currentTrackSRef.current
+        );
+        const targetKmh = curZone
+          ? curZone.speedLimitKmh
+          : (refs.physics.speedLimitTargetKmh ?? 50);
+        refs.physics.speedLimitTargetKmh = targetKmh;
+        const targetMs = targetKmh / 3.6;
+        const curMs = Math.hypot(refs.physics.vx, refs.physics.vz);
+        const err = targetMs - curMs;
+
+        if (err > 0.12) {
+          targetThrottle = Math.max(0.08, Math.min(0.65, err * 0.24));
+        } else if (err >= -0.45) {
+          targetThrottle = Math.max(0, Math.min(0.24, 0.07 + err * 0.18));
+        } else {
+          targetThrottle = 0;
+          targetBrake = Math.max(targetBrake, Math.min(0.55, (-err - 0.45) * 0.12));
+        }
+        accelMode = 'limit_hold';
+
+        const spec = CHASSIS_SPECS[carConfigRef.current.chassis];
+        if (
+          err > 3.8 &&
+          refs.physics.rpm > spec.redlineRpm * 0.84 &&
+          refs.physics.shiftHintTimer <= 0.15
+        ) {
+          refs.physics.shiftHint = `Upshift (E) to reach ${targetKmh} km/h limit`;
+          refs.physics.shiftHintTimer = 2.0;
+        }
+      }
+
+      const pedalRate =
+        accelMode === 'rapid' ? Math.min(1, 16 * dt) : Math.min(1, 7.5 * dt);
       inp.throttle += (targetThrottle - inp.throttle) * pedalRate;
-      inp.brake += (targetBrake - inp.brake) * pedalRate;
-      // Controlled clutch release rate so releasing glides smoothly through half-clutch bite
-      const clutchRate = targetClutch > inp.clutch ? Math.min(1, 20 * dt) : Math.min(1, 5.5 * dt);
+      inp.brake += (targetBrake - inp.brake) * Math.min(1, 14 * dt);
+      const clutchRate =
+        targetClutch > inp.clutch ? Math.min(1, 20 * dt) : Math.min(1, 5.5 * dt);
       inp.clutch += (targetClutch - inp.clutch) * clutchRate;
-      // Pass raw steering demand directly so physics integrates steering wheel angle by hold duration
       inp.steer = kSteer;
       inp.handbrake = handbrake;
+      inp.accelMode = accelMode;
       inp.gamepadConnected = gpConnected;
       inp.gamepadName = gpName;
     }
@@ -836,6 +1020,7 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
           }
 
           const closest = world.getClosestSample(physics.x, physics.z);
+          currentTrackSRef.current = closest.sample.s;
           physics.y += (closest.sample.point.y - physics.y) * Math.min(1, 16 * rawDt);
 
           let barrierImpactLabel: string | null = null;
@@ -1259,23 +1444,23 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
       s0.point.z + s0.right.z * (nextWorld.roadWidth * 0.22),
       yaw
     );
-    refs.physics.wipersOn = weather === 'rain' || weather === 'snow';
-    refs.physics.headlightMode =
-      weather === 'night' || weather === 'fog' ? 'high' : 'low';
+    refs.physics.wipersOn = false;
+    refs.physics.headlightMode = weather === 'night' ? 'high' : 'low';
+    currentTrackSRef.current = s0.s;
+    accelHoldTimeRef.current = 0;
+    lastAccelTapMsRef.current = 0;
+    justDoubleTappedRef.current = false;
     nextWorld.applyWeather(weather, refs.scene, refs.sunLight, refs.hemiLight, mapDef);
   }, [mapId]);
 
-  // Update Weather dynamically & auto-switch lights in Night / Fog
+  // Update Weather dynamically (lights auto-engage for Night, while Rain/Snow/Fog test proper tool use!)
   useEffect(() => {
     const refs = sceneRefs.current;
     if (!refs || !refs.world) return;
     const mapDef = MAP_DEFINITIONS[mapId];
     refs.world.applyWeather(weather, refs.scene, refs.sunLight, refs.hemiLight, mapDef);
-    refs.physics.wipersOn = weather === 'rain' || weather === 'snow';
-    if (weather === 'night' || weather === 'fog') {
+    if (weather === 'night') {
       refs.physics.headlightMode = 'high';
-    } else if (weather === 'rain') {
-      refs.physics.headlightMode = 'low';
     }
   }, [weather, mapId]);
 

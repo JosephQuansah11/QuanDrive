@@ -22,6 +22,7 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Sun,
   Volume2,
   VolumeX,
@@ -119,6 +120,7 @@ export const CockpitHUD: React.FC<CockpitHUDProps> = ({
   const [mirrorLayout, setMirrorLayout] = useState<MirrorLayout>(() =>
     computeMirrorLayout(window.innerWidth, window.innerHeight)
   );
+  const [rightMenuOpen, setRightMenuOpen] = useState(false);
   const [showControls, setShowControls] = useState(false);
 
   useEffect(() => {
@@ -219,19 +221,19 @@ export const CockpitHUD: React.FC<CockpitHUDProps> = ({
       )}
 
       <div className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-start justify-between gap-4 p-4">
-        {/* Top-Left: Map Info, Timer & Tasks / Practice Coaching */}
-        <div className="pointer-events-auto flex max-w-xs sm:max-w-sm flex-col gap-2.5 rounded-xl border border-zinc-800 bg-zinc-950/88 p-3.5 shadow-2xl">
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <div className="flex items-center gap-2 text-xs text-zinc-400">
-                <span>{mapDef.difficultyLabel}</span>
+        {/* Top-Left: Minimal Ahead-Focused Navigation, Practice Phase & Alerts */}
+        <div className="pointer-events-auto flex max-w-[300px] sm:max-w-[330px] flex-col gap-2 rounded-xl border border-zinc-800 bg-zinc-950/88 p-2.5 shadow-2xl">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+                <span className="truncate">{mapDef.difficultyLabel}</span>
                 <span aria-hidden="true">·</span>
-                <span className="flex items-center gap-1 text-zinc-300">
-                  <WeatherIcon className="h-3.5 w-3.5" />
+                <span className="flex items-center gap-1 text-zinc-300 shrink-0">
+                  <WeatherIcon className="h-3 w-3" />
                   {WEATHER_PHYSICS[weather].label}
                 </span>
               </div>
-              <h1 className="font-display text-lg font-bold tracking-tight text-white">
+              <h1 className="truncate font-display text-base font-bold tracking-tight text-white">
                 {mapDef.name}
               </h1>
             </div>
@@ -387,6 +389,26 @@ export const CockpitHUD: React.FC<CockpitHUDProps> = ({
             </div>
           )}
 
+          {telemetry.windshieldBuildup >= 0.22 &&
+            ((weather === 'rain' && !telemetry.wipersOn) ||
+              (weather === 'snow' && (!telemetry.wipersOn || telemetry.headlightMode === 'off')) ||
+              (weather === 'fog' && telemetry.headlightMode !== 'high')) && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-sky-400/60 bg-sky-950/85 px-2.5 py-1.5 text-xs text-sky-100">
+                <span className="font-semibold">
+                  {weather === 'rain'
+                    ? 'Rain on Windscreen — Press K (Wipers)'
+                    : weather === 'snow'
+                      ? !telemetry.wipersOn
+                        ? 'Snow Buildup — Press K (Wipers)'
+                        : 'Frost Haze — Turn Lights ON (L)'
+                      : 'Fog Mist on Glass — Press L (High+Fog Lights)'}
+                </span>
+                <span className="font-mono-num shrink-0 rounded bg-sky-800/80 px-1.5 py-0.5 text-[10px] font-bold">
+                  {Math.round(telemetry.windshieldBuildup * 100)}%
+                </span>
+              </div>
+            )}
+
           {diversionPrompt && (
             <div className="flex items-center justify-between gap-2 rounded-lg border border-sky-500/50 bg-sky-950/70 px-2.5 py-1.5 text-xs text-sky-100">
               <div className="flex items-center gap-1.5 min-w-0">
@@ -429,216 +451,261 @@ export const CockpitHUD: React.FC<CockpitHUDProps> = ({
           )}
 
           {isPractice ? (
-            <div className="border-t border-zinc-800/80 pt-2.5">
-              <div className="mb-1.5 flex items-center justify-between">
-                <span className="text-xs font-semibold text-sky-300">
-                  Drill {activeLesson.step} of {PRACTICE_LESSONS.length}: {activeLesson.title}
+            <div className="border-t border-zinc-800/80 pt-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate text-xs font-semibold text-sky-300">
+                  Phase {activeLesson.step}/{PRACTICE_LESSONS.length}: {activeLesson.title}
                 </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  {PRACTICE_LESSONS.map((lesson, idx) => (
+                    <button
+                      key={lesson.id}
+                      type="button"
+                      onClick={() => onSelectPracticeStep(idx)}
+                      title={lesson.title}
+                      className={`h-1.5 w-3.5 rounded-full transition-colors ${
+                        idx < practiceLessonIdx
+                          ? 'bg-emerald-500'
+                          : idx === practiceLessonIdx
+                            ? 'bg-sky-400'
+                            : 'bg-zinc-800 hover:bg-zinc-700'
+                      }`}
+                    />
+                  ))}
+                </div>
               </div>
-              <p className="text-xs leading-relaxed text-zinc-200">
+              <p className="mt-1 text-[11px] leading-snug text-zinc-200">
                 {activeLesson.instruction}
               </p>
-              <p className="mt-1 text-[11px] text-zinc-400">{activeLesson.hint}</p>
-              <div className="mt-2.5 flex items-center gap-1.5">
-                {PRACTICE_LESSONS.map((lesson, idx) => (
-                  <button
-                    key={lesson.id}
-                    type="button"
-                    onClick={() => onSelectPracticeStep(idx)}
-                    title={lesson.title}
-                    className={`h-2 flex-1 rounded-full transition-colors ${
-                      idx < practiceLessonIdx
-                        ? 'bg-emerald-500'
-                        : idx === practiceLessonIdx
-                          ? 'bg-sky-400'
-                          : 'bg-zinc-800 hover:bg-zinc-700'
-                    }`}
-                  />
-                ))}
-              </div>
             </div>
-          ) : (
-            <div className="max-h-[34vh] space-y-1.5 overflow-y-auto border-t border-zinc-800/80 pt-2.5 pr-0.5">
-              {tasks.map((task, idx) => {
-                const blockedByPrev =
-                  Boolean(task.requiresPreviousCompleted) &&
-                  idx > 0 &&
-                  !tasks[idx - 1].completed;
+          ) : (() => {
+            const completedCount = tasks.filter((t) => t.completed).length;
+            const currentIdx = tasks.findIndex((t) => !t.completed);
+            const currentTask = currentIdx >= 0 ? tasks[currentIdx] : null;
+            const nextTask =
+              currentIdx >= 0 && currentIdx + 1 < tasks.length
+                ? tasks[currentIdx + 1]
+                : null;
 
-                return (
-                  <div
-                    key={task.id}
-                    className={`flex items-start gap-2 rounded-lg px-2 py-1.5 text-xs ${
-                      task.completed
-                        ? 'bg-emerald-950/35 text-emerald-300'
-                        : blockedByPrev
-                          ? 'bg-zinc-900/40 text-zinc-500'
-                          : 'bg-zinc-900/80 text-zinc-200 border border-zinc-800/70'
-                    }`}
-                  >
-                    {task.completed ? (
-                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                    ) : (
-                      <Circle
-                        className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
-                          blockedByPrev ? 'text-zinc-600' : 'text-amber-400'
-                        }`}
-                      />
-                    )}
+            return (
+              <div className="space-y-1.5 border-t border-zinc-800/80 pt-2">
+                <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                  <span>Ahead</span>
+                  <span className="font-mono-num text-zinc-300">
+                    {completedCount}/{tasks.length} Done
+                  </span>
+                </div>
+
+                {currentTask ? (
+                  <div className="flex items-start gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/85 px-2 py-1.5 text-xs text-zinc-100">
+                    <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-2 font-medium">
-                        <span className="truncate">{task.title}</span>
-                        <span className="font-mono-num text-[11px] text-zinc-400 shrink-0">
-                          {task.progress}/{task.targetProgress}
+                      <div className="flex items-center justify-between gap-2 font-semibold">
+                        <span className="truncate">{currentTask.title}</span>
+                        <span className="font-mono-num text-[11px] text-amber-300 shrink-0">
+                          {currentTask.progress}/{currentTask.targetProgress}
                         </span>
                       </div>
-                      {!task.completed && !blockedByPrev && (
-                        <p className="mt-0.5 text-[11px] text-zinc-400 leading-snug">
-                          {task.description}
-                        </p>
-                      )}
+                      <p className="mt-0.5 text-[11px] text-zinc-400 leading-snug">
+                        {currentTask.description}
+                      </p>
                     </div>
                   </div>
-                );
-              })}
-            </div>
-          )}
+                ) : (
+                  <div className="flex items-center gap-2 rounded-lg bg-emerald-950/40 px-2 py-1.5 text-xs text-emerald-300">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                    <span className="font-semibold">All Objectives Complete</span>
+                  </div>
+                )}
+
+                {nextTask && (
+                  <div className="flex items-center justify-between gap-2 px-1 text-[11px] text-zinc-400">
+                    <span className="truncate">Next: {nextTask.title}</span>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
 
-        {/* Top-Right: Compact Controls Bar */}
+        {/* Top-Right: Hidden by Default Behind Compact Toggle Button */}
         <div className="pointer-events-auto flex flex-col items-end gap-2">
-          {isPractice && (
-            <div className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-950/90 p-1 shadow-xl">
-              {(['clear', 'night', 'rain', 'fog', 'snow'] as WeatherType[]).map((w) => (
-                <button
-                  key={w}
-                  type="button"
-                  onClick={() => onChangeWeather(w)}
-                  className={`rounded-lg px-2.5 py-1.5 text-xs font-medium capitalize transition-colors whitespace-nowrap ${
-                    weather === w
-                      ? 'bg-zinc-100 text-zinc-950'
-                      : 'text-zinc-300 hover:bg-zinc-900'
-                  }`}
-                >
-                  {w}
-                </button>
-              ))}
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center justify-end gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950/90 p-1.5 shadow-xl">
+          <div className="flex items-center gap-1.5">
+            {gamepadConnected && !rightMenuOpen && (
+              <span
+                title={gamepadName || 'Gamepad Ready'}
+                className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-zinc-950/90 px-2 py-1.5 text-[11px] font-medium text-emerald-300 shadow-lg"
+              >
+                <Gamepad2 className="h-3.5 w-3.5" />
+                Pad
+              </span>
+            )}
             <button
               type="button"
-              onClick={onCycleCamera}
-              className="flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 transition-colors whitespace-nowrap"
-              title="Switch Camera View (V)"
-            >
-              <Camera className="h-3.5 w-3.5 text-amber-400" />
-              <span className="capitalize">{cameraMode}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleMirrors}
-              className={`flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                mirrorsEnabled
-                  ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
-                  : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+              onClick={() => {
+                setRightMenuOpen((prev) => {
+                  const next = !prev;
+                  if (!next) setShowControls(false);
+                  return next;
+                });
+              }}
+              className={`flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold shadow-xl transition-colors ${
+                rightMenuOpen
+                  ? 'border-zinc-700 bg-zinc-900 text-white'
+                  : 'border-zinc-800 bg-zinc-950/88 text-zinc-200 hover:bg-zinc-900'
               }`}
-              title="Toggle Rear & Side Mirrors (M)"
+              title={rightMenuOpen ? 'Hide Menu' : 'Open Quick Menu'}
             >
-              <FlipHorizontal2 className="h-3.5 w-3.5" />
-              Mirrors
-            </button>
-
-            <button
-              type="button"
-              onClick={onCycleLights}
-              className={`flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                telemetry.headlightMode === 'high'
-                  ? 'bg-amber-500/25 text-amber-200 border border-amber-400/50'
-                  : telemetry.headlightMode === 'low'
-                    ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-                    : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
-              }`}
-              title="Cycle Headlights & Fog Lights (L)"
-            >
-              <Lightbulb className="h-3.5 w-3.5" />
-              {lightLabel}
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleWipers}
-              className={`flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                telemetry.wipersOn
-                  ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
-                  : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
-              }`}
-              title="Windshield Wipers (K)"
-            >
-              <Eye className="h-3.5 w-3.5" />
-              Wipers
-            </button>
-
-            <button
-              type="button"
-              onClick={onOpenGarage}
-              className="flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 transition-colors whitespace-nowrap"
-            >
-              <Wrench className="h-3.5 w-3.5 text-sky-400" />
-              Customize
-            </button>
-
-            <button
-              type="button"
-              onClick={onOpenMaps}
-              className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors whitespace-nowrap"
-            >
-              <MapIcon className="h-3.5 w-3.5" />
-              Maps
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowControls((v) => !v)}
-              className={`flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                gamepadConnected
-                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-500/30'
-                  : showControls
-                    ? 'bg-zinc-800 text-zinc-100 border border-zinc-700'
-                    : 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
-              }`}
-              title="Controller & Keyboard Bindings"
-            >
-              <Gamepad2 className="h-3.5 w-3.5" />
-              <span>{gamepadConnected ? 'Pad Ready' : 'Controls'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onResetCar}
-              className="rounded-lg bg-zinc-900 p-1.5 text-zinc-300 hover:bg-zinc-800 transition-colors"
-              title="Reset Car to Start"
-            >
-              <RotateCcw className="h-4 w-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleMute}
-              className="rounded-lg bg-zinc-900 p-1.5 text-zinc-300 hover:bg-zinc-800 transition-colors"
-              title={muted ? 'Unmute Engine Audio' : 'Mute Engine Audio'}
-            >
-              {muted ? (
-                <VolumeX className="h-4 w-4 text-zinc-500" />
+              {rightMenuOpen ? (
+                <>
+                  <X className="h-3.5 w-3.5" />
+                  <span>Hide</span>
+                </>
               ) : (
-                <Volume2 className="h-4 w-4" />
+                <>
+                  <SlidersHorizontal className="h-3.5 w-3.5 text-amber-400" />
+                  <span>Menu</span>
+                </>
               )}
             </button>
           </div>
 
-          {showControls && (
+          {rightMenuOpen && (
+            <>
+              {isPractice && (
+                <div className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-zinc-950/92 p-1 shadow-xl">
+                  {(['clear', 'night', 'rain', 'fog', 'snow'] as WeatherType[]).map((w) => (
+                    <button
+                      key={w}
+                      type="button"
+                      onClick={() => onChangeWeather(w)}
+                      className={`rounded-lg px-2.5 py-1.5 text-xs font-medium capitalize transition-colors whitespace-nowrap ${
+                        weather === w
+                          ? 'bg-zinc-100 text-zinc-950'
+                          : 'text-zinc-300 hover:bg-zinc-900'
+                      }`}
+                    >
+                      {w}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950/92 p-1.5 shadow-xl max-w-md">
+                <button
+                  type="button"
+                  onClick={onCycleCamera}
+                  className="flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 transition-colors whitespace-nowrap"
+                  title="Switch Camera View (V)"
+                >
+                  <Camera className="h-3.5 w-3.5 text-amber-400" />
+                  <span className="capitalize">{cameraMode}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onToggleMirrors}
+                  className={`flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    mirrorsEnabled
+                      ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                      : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                  title="Toggle Rear & Side Mirrors (M)"
+                >
+                  <FlipHorizontal2 className="h-3.5 w-3.5" />
+                  Mirrors
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onCycleLights}
+                  className={`flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    telemetry.headlightMode === 'high'
+                      ? 'bg-amber-500/25 text-amber-200 border border-amber-400/50'
+                      : telemetry.headlightMode === 'low'
+                        ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                        : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                  title="Cycle Headlights & Fog Lights (L)"
+                >
+                  <Lightbulb className="h-3.5 w-3.5" />
+                  {lightLabel}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onToggleWipers}
+                  className={`flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    telemetry.wipersOn
+                      ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                      : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                  title="Windshield Wipers (K)"
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                  Wipers
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onOpenGarage}
+                  className="flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 transition-colors whitespace-nowrap"
+                >
+                  <Wrench className="h-3.5 w-3.5 text-sky-400" />
+                  Customize
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onOpenMaps}
+                  className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors whitespace-nowrap"
+                >
+                  <MapIcon className="h-3.5 w-3.5" />
+                  Maps
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowControls((v) => !v)}
+                  className={`flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    gamepadConnected
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-500/30'
+                      : showControls
+                        ? 'bg-zinc-800 text-zinc-100 border border-zinc-700'
+                        : 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
+                  }`}
+                  title="Controller & Keyboard Bindings"
+                >
+                  <Gamepad2 className="h-3.5 w-3.5" />
+                  <span>{gamepadConnected ? 'Pad Ready' : 'Controls'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onResetCar}
+                  className="rounded-lg bg-zinc-900 p-1.5 text-zinc-300 hover:bg-zinc-800 transition-colors"
+                  title="Reset Car to Start"
+                >
+                  <RotateCcw className="h-4 w-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onToggleMute}
+                  className="rounded-lg bg-zinc-900 p-1.5 text-zinc-300 hover:bg-zinc-800 transition-colors"
+                  title={muted ? 'Unmute Engine Audio' : 'Mute Engine Audio'}
+                >
+                  {muted ? (
+                    <VolumeX className="h-4 w-4 text-zinc-500" />
+                  ) : (
+                    <Volume2 className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
+            </>
+          )}
+
+          {rightMenuOpen && showControls && (
             <div className="w-[340px] rounded-xl border border-zinc-700/90 bg-zinc-950/95 p-3.5 text-xs text-zinc-200 shadow-2xl">
               <div className="mb-2.5 flex items-center justify-between border-b border-zinc-800 pb-2">
                 <div className="flex items-center gap-2">
@@ -711,8 +778,16 @@ export const CockpitHUD: React.FC<CockpitHUDProps> = ({
                   <span className="font-mono-num text-zinc-100">RB·R3 / L·K</span>
                 </div>
                 <div className="flex justify-between gap-2">
-                  <span className="text-zinc-400">Start Engine</span>
-                  <span className="font-mono-num text-zinc-100">Start / R</span>
+                  <span className="text-zinc-400">Start/Stop (N)</span>
+                  <span className="font-mono-num text-zinc-100">Start / I</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-zinc-400">Rapid Accel</span>
+                  <span className="font-mono-num text-zinc-100">Hold W / ↑</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-zinc-400">Speed Limit Hold</span>
+                  <span className="font-mono-num text-zinc-100">2× Press W / ↑</span>
                 </div>
                 <div className="flex justify-between gap-2">
                   <span className="text-zinc-400">Camera / Mirrors</span>
@@ -720,21 +795,23 @@ export const CockpitHUD: React.FC<CockpitHUDProps> = ({
                 </div>
               </div>
               <p className="mt-2 border-t border-zinc-800/80 pt-1.5 text-[10px] text-zinc-400 leading-snug">
-                Tip: Hold LB + B or A together to shift gears cleanly. Pull Right Stick down gently (or hold D-Pad Down) to modulate half-clutch bite on hill starts.
+                Tip: Shift to Neutral (N) and press I to shut off the engine with auto-handbrake. Double-press W/↑ to maintain the active speed limit, or use K (Wipers) & L (Fog Lights) in bad weather.
               </p>
             </div>
           )}
 
-          <div className="hidden xl:flex items-center gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/80 px-3 py-1 text-[11px] text-zinc-400">
-            <Compass className="h-3.5 w-3.5 text-zinc-500" />
-            <span>WASD / L-Stick + Triggers</span>
-            <span aria-hidden="true">·</span>
-            <span>Shift / LB: Clutch</span>
-            <span aria-hidden="true">·</span>
-            <span>F / R-Stick ↓: Half-Clutch</span>
-            <span aria-hidden="true">·</span>
-            <span>Z/X: Blinkers</span>
-          </div>
+          {rightMenuOpen && (
+            <div className="hidden xl:flex items-center gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/80 px-3 py-1 text-[11px] text-zinc-400">
+              <Compass className="h-3.5 w-3.5 text-zinc-500" />
+              <span>I (N): Engine On/Off</span>
+              <span aria-hidden="true">·</span>
+              <span>Hold W/↑: Rapid</span>
+              <span aria-hidden="true">·</span>
+              <span>2× W/↑: Speed Limit</span>
+              <span aria-hidden="true">·</span>
+              <span>K/L: Wipers/Fog</span>
+            </div>
+          )}
         </div>
       </div>
     </>

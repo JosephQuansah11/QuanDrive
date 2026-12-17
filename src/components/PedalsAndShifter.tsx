@@ -1,5 +1,16 @@
 import React from 'react';
-import { ArrowLeft, ArrowRight, Coffee, Fuel, Gamepad2, RotateCcw, TriangleAlert } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Coffee,
+  Fuel,
+  Gamepad2,
+  Gauge,
+  Power,
+  RotateCcw,
+  TriangleAlert,
+  Zap,
+} from 'lucide-react';
 import { GEAR_ORDER } from '../sim/constants';
 import { GearValue, VehicleTelemetry } from '../types/sim';
 
@@ -14,6 +25,7 @@ interface PedalsAndShifterProps {
   onToggleBlinker: (mode: 'left' | 'right' | 'hazard') => void;
   onTouchPedal: (pedal: 'clutch' | 'brake' | 'throttle', value: number) => void;
   onIgnite: () => void;
+  onToggleHandbrake: () => void;
 }
 
 export const PedalsAndShifter: React.FC<PedalsAndShifterProps> = ({
@@ -27,6 +39,7 @@ export const PedalsAndShifter: React.FC<PedalsAndShifterProps> = ({
   onToggleBlinker,
   onTouchPedal,
   onIgnite,
+  onToggleHandbrake,
 }) => {
   const rpmPct = Math.min(100, (telemetry.rpm / telemetry.redlineRpm) * 100);
   const isRedline = rpmPct >= 88;
@@ -164,13 +177,13 @@ export const PedalsAndShifter: React.FC<PedalsAndShifterProps> = ({
           </div>
         )}
 
-        {/* Blinker Indicators & Quick Controls */}
-        <div className="flex w-full items-center justify-between gap-2 border-b border-zinc-800/80 pb-1.5">
+        {/* Blinker Indicators, Handbrake & Ignition Quick Controls */}
+        <div className="flex w-full items-center justify-between gap-1.5 border-b border-zinc-800/80 pb-1.5">
           <button
             type="button"
             onClick={() => onToggleBlinker('left')}
             title="Left Blinker (Z)"
-            className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+            className={`flex items-center gap-1 rounded-md px-2 py-1 text-xs font-semibold transition-colors ${
               leftBlinkerOn
                 ? 'bg-emerald-500 text-zinc-950'
                 : telemetry.blinker === 'left' || telemetry.blinker === 'hazard'
@@ -186,7 +199,7 @@ export const PedalsAndShifter: React.FC<PedalsAndShifterProps> = ({
             type="button"
             onClick={() => onToggleBlinker('hazard')}
             title="Hazard Blinkers (B)"
-            className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
               telemetry.blinker === 'hazard' && telemetry.blinkerLit
                 ? 'bg-amber-500 text-zinc-950'
                 : telemetry.blinker === 'hazard'
@@ -195,14 +208,41 @@ export const PedalsAndShifter: React.FC<PedalsAndShifterProps> = ({
             }`}
           >
             <TriangleAlert className="h-3 w-3" />
-            Hazard (B)
+            B
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleHandbrake}
+            title="Toggle Handbrake (Space) — Auto-engaged when stopping engine in N"
+            className={`rounded-md px-2 py-1 text-[11px] font-bold transition-colors whitespace-nowrap ${
+              telemetry.handbrakeLocked
+                ? 'border border-red-400 bg-red-600 text-white shadow-sm'
+                : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            {telemetry.handbrakeLocked ? '(P) BRAKE ON' : '(P) Brake'}
+          </button>
+
+          <button
+            type="button"
+            onClick={onIgnite}
+            title="Start / Stop Engine (I — Shift to N to Stop Engine)"
+            className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+              telemetry.engineRunning && !telemetry.stalled
+                ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-500/40 hover:bg-red-950/80 hover:text-red-200 hover:border-red-500/50'
+                : 'border border-amber-400 bg-amber-500 text-zinc-950'
+            }`}
+          >
+            <Power className="h-3 w-3" />
+            {telemetry.engineRunning && !telemetry.stalled ? 'I · On' : 'I · Start'}
           </button>
 
           <button
             type="button"
             onClick={() => onToggleBlinker('right')}
             title="Right Blinker (X)"
-            className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+            className={`flex items-center gap-1 rounded-md px-2 py-1 text-xs font-semibold transition-colors ${
               rightBlinkerOn
                 ? 'bg-emerald-500 text-zinc-950'
                 : telemetry.blinker === 'right' || telemetry.blinker === 'hazard'
@@ -216,12 +256,25 @@ export const PedalsAndShifter: React.FC<PedalsAndShifterProps> = ({
         </div>
 
         <div className="flex w-full items-center justify-between gap-5">
-          {/* Speed Readout */}
-          <div className="flex items-baseline gap-1.5">
-            <span className="font-mono-num text-4xl font-bold tracking-tight text-white">
-              {telemetry.speedKmh}
-            </span>
-            <span className="text-xs font-medium text-zinc-400">km/h</span>
+          {/* Speed Readout + Cruise / Rapid Indicator */}
+          <div className="flex flex-col">
+            <div className="flex items-baseline gap-1.5">
+              <span className="font-mono-num text-4xl font-bold tracking-tight text-white">
+                {telemetry.speedKmh}
+              </span>
+              <span className="text-xs font-medium text-zinc-400">km/h</span>
+            </div>
+            {telemetry.speedLimitHold && telemetry.speedLimitTargetKmh !== null ? (
+              <span className="mt-0.5 inline-flex items-center gap-1 rounded bg-sky-500/20 border border-sky-400/45 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 whitespace-nowrap">
+                <Gauge className="h-3 w-3" />
+                HOLD {telemetry.speedLimitTargetKmh} km/h
+              </span>
+            ) : telemetry.accelMode === 'rapid' ? (
+              <span className="mt-0.5 inline-flex items-center gap-1 rounded bg-amber-500/20 border border-amber-400/45 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 whitespace-nowrap">
+                <Zap className="h-3 w-3" />
+                RAPID ACCEL
+              </span>
+            ) : null}
           </div>
 
           {/* Active Gear Display */}
@@ -240,11 +293,13 @@ export const PedalsAndShifter: React.FC<PedalsAndShifterProps> = ({
             <span className="mt-1 text-[10px] font-medium text-zinc-400">
               {telemetry.stalled
                 ? 'STALLED'
-                : telemetry.inBiteZone
-                  ? 'HALF CLUTCH'
-                  : telemetry.engineRunning
-                    ? 'RUNNING'
-                    : 'OFF'}
+                : !telemetry.engineRunning
+                  ? 'ENGINE OFF'
+                  : telemetry.handbrakeLocked
+                    ? 'PARK BRAKE'
+                    : telemetry.inBiteZone
+                      ? 'HALF CLUTCH'
+                      : 'RUNNING'}
             </span>
           </div>
 
@@ -369,14 +424,14 @@ export const PedalsAndShifter: React.FC<PedalsAndShifterProps> = ({
           </div>
         </div>
 
-        {telemetry.stalled && (
+        {(telemetry.stalled || !telemetry.engineRunning) && (
           <button
             type="button"
             onClick={onIgnite}
             className="mt-0.5 flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            Restart Engine (I)
+            {telemetry.stalled ? 'Restart Engine (I)' : 'Start Engine (I)'}
           </button>
         )}
       </div>
@@ -474,8 +529,18 @@ export const PedalsAndShifter: React.FC<PedalsAndShifterProps> = ({
 
         {/* ACCELERATOR PEDAL */}
         <div className="flex flex-col items-center gap-1">
-          <span className="font-mono-num text-[11px] font-semibold text-emerald-400">
-            {Math.round(telemetry.throttle * 100)}%
+          <span
+            className={`font-mono-num text-[11px] font-semibold ${
+              telemetry.speedLimitHold
+                ? 'text-sky-300'
+                : telemetry.accelMode === 'rapid'
+                  ? 'text-amber-300'
+                  : 'text-emerald-400'
+            }`}
+          >
+            {telemetry.speedLimitHold
+              ? 'LIMIT'
+              : `${Math.round(telemetry.throttle * 100)}%`}
           </span>
           <button
             type="button"
@@ -488,15 +553,29 @@ export const PedalsAndShifter: React.FC<PedalsAndShifterProps> = ({
             }}
             onPointerUp={(e) => handlePedalPointer('throttle', e, false)}
             onPointerCancel={(e) => handlePedalPointer('throttle', e, false)}
-            className="relative h-28 w-14 overflow-hidden rounded-lg border border-zinc-700 bg-zinc-900 transition-transform active:scale-95 cursor-pointer"
-            title="Accelerator Pedal (W / Up Arrow, or Gamepad R2)"
+            className={`relative h-28 w-14 overflow-hidden rounded-lg border transition-transform active:scale-95 cursor-pointer ${
+              telemetry.speedLimitHold
+                ? 'border-sky-400 bg-zinc-900'
+                : telemetry.accelMode === 'rapid'
+                  ? 'border-amber-400 bg-zinc-900'
+                  : 'border-zinc-700 bg-zinc-900'
+            }`}
+            title="Gas Pedal: Hold W/↑ for Rapid Accel, Double-Press W/↑ to Maintain Speed Limit"
           >
             <div
-              className="absolute inset-x-0 bottom-0 bg-emerald-500/85 transition-[height] duration-75"
+              className={`absolute inset-x-0 bottom-0 transition-[height] duration-75 ${
+                telemetry.speedLimitHold
+                  ? 'bg-sky-500/85'
+                  : telemetry.accelMode === 'rapid'
+                    ? 'bg-amber-500/85'
+                    : 'bg-emerald-500/85'
+              }`}
               style={{ height: `${telemetry.throttle * 100}%` }}
             />
             <div className="relative z-10 flex h-full flex-col justify-between p-1.5">
-              <span className="text-[10px] font-bold text-zinc-200">GAS</span>
+              <span className="text-[10px] font-bold text-zinc-200">
+                {telemetry.accelMode === 'rapid' ? 'FAST' : 'GAS'}
+              </span>
               <div className="space-y-1 opacity-40">
                 <div className="h-0.5 w-full bg-zinc-300" />
                 <div className="h-0.5 w-full bg-zinc-300" />

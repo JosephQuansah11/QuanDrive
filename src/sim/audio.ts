@@ -267,6 +267,43 @@ class DrivingAudioEngine {
     osc.stop(now + 0.42);
   }
 
+  public playEngineStop() {
+    if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(98, now);
+    osc.frequency.exponentialRampToValueAtTime(30, now + 0.36);
+    gain.gain.setValueAtTime(0.2, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.4);
+  }
+
+  public playHandbrakeClick(engaged: boolean) {
+    if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const clicks = engaged ? [0, 0.045, 0.09] : [0];
+    clicks.forEach((offset, idx) => {
+      if (!this.ctx || !this.masterGain) return;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'square';
+      const t = now + offset;
+      osc.frequency.setValueAtTime(engaged ? 360 + idx * 95 : 220, t);
+      osc.frequency.exponentialRampToValueAtTime(110, t + 0.032);
+      gain.gain.setValueAtTime(0.12, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.035);
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(t);
+      osc.stop(t + 0.04);
+    });
+  }
+
   public playImpact(
     intensity: number,
     surface: 'metal' | 'cone' | 'hard' | 'soft' = 'hard'

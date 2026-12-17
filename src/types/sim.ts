@@ -151,6 +151,7 @@ export interface InputState {
   clutch: number; // 0..1 (1 = fully pressed / disengaged)
   steer: number; // -1 (left) .. +1 (right)
   handbrake: boolean;
+  accelMode: 'manual' | 'rapid' | 'limit_hold';
   gamepadConnected: boolean;
   gamepadName: string;
 }
@@ -162,6 +163,11 @@ export interface VehicleTelemetry {
   gear: GearValue;
   engineRunning: boolean;
   stalled: boolean;
+  handbrakeLocked: boolean;
+  handbrakeActive: boolean;
+  speedLimitHold: boolean;
+  speedLimitTargetKmh: number | null;
+  accelMode: 'manual' | 'rapid' | 'limit_hold';
   clutchBite: number; // 0..1 engagement
   inBiteZone: boolean;
   throttle: number;
@@ -180,6 +186,9 @@ export interface VehicleTelemetry {
   distanceMeters: number;
   headlightMode: HeadlightMode;
   wipersOn: boolean;
+  wiperPhase: number;
+  windshieldBuildup: number; // 0..1
+  windshieldKind: 'none' | 'rain' | 'snow' | 'fog';
   blinker: BlinkerState;
   blinkerLit: boolean;
   fuelPct: number; // 0..100
