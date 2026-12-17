@@ -1,0 +1,8 @@
+{
+  "name": "Apex Drive 3D",
+  "description": "Realistic 3D driving simulator featuring manual clutch and gearbox physics, customizable cars, first-person cockpit view, dynamic weather, AI traffic, practice proving grounds, and timed difficulty challenges.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

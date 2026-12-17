@@ -1,0 +1,1283 @@
+import React, { useEffect, useRef } from 'react';
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { audioEngine } from '../sim/audio';
+import { buildPlayerCar, PlayerCarRig } from '../sim/carBuilder';
+import { MAP_DEFINITIONS } from '../sim/constants';
+import {
+  applyCollisionImpact,
+  attemptGearShift,
+  createInitialPhysicsState,
+  extractTelemetry,
+  igniteEngine,
+  shiftDown,
+  shiftUp,
+  stepVehiclePhysics,
+  toggleBlinker,
+  VehiclePhysicsState,
+} from '../sim/physics';
+import { buildWorld, getZoneAtS, WorldContext } from '../sim/worldBuilder';
+import {
+  AccidentCategory,
+  AccidentOutcome,
+  ActiveFacilityInfo,
+  CameraMode,
+  CarCustomization,
+  DifficultyId,
+  GearValue,
+  HeadlightMode,
+  InputState,
+  RoadZone,
+  VehicleTelemetry,
+  WeatherType,
+} from '../types/sim';
+
+export interface SimCommandBridge {
+  shiftTo: (gear: GearValue) => void;
+  shiftUp: () => void;
+  shiftDown: () => void;
+  ignite: () => void;
+  resetCar: () => void;
+  cycleHeadlights: () => void;
+  toggleWipers: () => void;
+  toggleBlinker: (mode: 'left' | 'right' | 'hazard') => void;
+  setTouchPedal: (pedal: 'clutch' | 'brake' | 'throttle', value: number) => void;
+}
+
+export interface MirrorLayout {
+  rear: { left: number; top: number; width: number; height: number };
+  left: { left: number; top: number; width: number; height: number };
+  right: { left: number; top: number; width: number; height: number };
+}
+
+export function computeMirrorLayout(vw: number, vh: number): MirrorLayout {
+  const rearW = Math.min(252, Math.max(150, Math.round(vw * 0.21)));
+  const rearH = 70;
+  const sideW = Math.min(162, Math.max(110, Math.round(vw * 0.13)));
+  const sideH = 92;
+  const sideTop = Math.max(180, vh - 224 - sideH);
+
+  return {
+    rear: {
+      left: Math.round((vw - rearW) / 2),
+      top: 14,
+      width: rearW,
+      height: rearH,
+    },
+    left: {
+      left: 16,
+      top: sideTop,
+      width: sideW,
+      height: sideH,
+    },
+    right: {
+      left: vw - 16 - sideW,
+      top: sideTop,
+      width: sideW,
+      height: sideH,
+    },
+  };
+}
+
+interface SimulatorCanvasProps {
+  mapId: DifficultyId;
+  weather: WeatherType;
+  cameraMode: CameraMode;
+  mirrorsEnabled: boolean;
+  carConfig: CarCustomization;
+  paused: boolean;
+  onTelemetry: (telemetry: VehicleTelemetry, gamepadActive: boolean, gamepadName: string) => void;
+  onTaskEvent: (event: {
+    trackS: number;
+    speedKmh: number;
+    newOvertakes: number;
+    collided: boolean;
+    currentZone: RoadZone | null;
+    activeFacility: ActiveFacilityInfo | null;
+    upcomingIntersection: {
+      name: string;
+      signal: 'green' | 'amber' | 'red';
+      distMeters: number;
+    } | null;
+    diversionPrompt: {
+      name: string;
+      leftLabel: string;
+      rightLabel: string;
+    } | null;
+    diversionAlert: string | null;
+    hazardWarning: string | null;
+    impactLabel: string | null;
+    accidentEvent: {
+      category: AccidentCategory;
+      outcome: AccidentOutcome;
+      label: string;
+      speedKmh: number;
+      marksDeducted: number;
+    } | null;
+  }) => void;
+  onCycleCamera: () => void;
+  onToggleMirrors: () => void;
+  bridgeRef: React.MutableRefObject<SimCommandBridge | null>;
+}
+
+// Pre-allocated reusable math objects (zero GC in render loop)
+const _camTargetPos = new THREE.Vector3();
+const _camLookAt = new THREE.Vector3();
+const _carWorldPos = new THREE.Vector3();
+const _fwdVec = new THREE.Vector3();
+const _rightVec = new THREE.Vector3();
+const _upVec = new THREE.Vector3(0, 1, 0);
+
+const HEADLIGHT_CYCLE: HeadlightMode[] = ['off', 'low', 'high'];
+
+export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
+  mapId,
+  weather,
+  cameraMode,
+  mirrorsEnabled,
+  carConfig,
+  paused,
+  onTelemetry,
+  onTaskEvent,
+  onCycleCamera,
+  onToggleMirrors,
+  bridgeRef,
+}) => {
+  const mountRef = useRef<HTMLDivElement | null>(null);
+
+  const weatherRef = useRef(weather);
+  const cameraModeRef = useRef(cameraMode);
+  const mirrorsEnabledRef = useRef(mirrorsEnabled);
+  const carConfigRef = useRef(carConfig);
+  const pausedRef = useRef(paused);
+  const mapIdRef = useRef(mapId);
+  const onTelemetryRef = useRef(onTelemetry);
+  const onTaskEventRef = useRef(onTaskEvent);
+  const onCycleCameraRef = useRef(onCycleCamera);
+  const onToggleMirrorsRef = useRef(onToggleMirrors);
+
+  weatherRef.current = weather;
+  cameraModeRef.current = cameraMode;
+  mirrorsEnabledRef.current = mirrorsEnabled;
+  carConfigRef.current = carConfig;
+  pausedRef.current = paused;
+  mapIdRef.current = mapId;
+  onTelemetryRef.current = onTelemetry;
+  onTaskEventRef.current = onTaskEvent;
+  onCycleCameraRef.current = onCycleCamera;
+  onToggleMirrorsRef.current = onToggleMirrors;
+
+  const sceneRefs = useRef<{
+    scene: THREE.Scene;
+    renderer: THREE.WebGLRenderer;
+    camera: THREE.PerspectiveCamera;
+    mirrorCamRear: THREE.PerspectiveCamera;
+    mirrorCamSide: THREE.PerspectiveCamera;
+    rearRT: THREE.WebGLRenderTarget;
+    leftRT: THREE.WebGLRenderTarget;
+    rightRT: THREE.WebGLRenderTarget;
+    orthoScene: THREE.Scene;
+    orthoCamera: THREE.OrthographicCamera;
+    rearQuad: THREE.Mesh;
+    leftQuad: THREE.Mesh;
+    rightQuad: THREE.Mesh;
+    sunLight: THREE.DirectionalLight;
+    hemiLight: THREE.HemisphereLight;
+    world: WorldContext | null;
+    carRig: PlayerCarRig | null;
+    physics: VehiclePhysicsState;
+    isSoftwareGl: boolean;
+    maxAnisotropy: number;
+    garageOrbitAngle: number;
+  } | null>(null);
+
+  const keysRef = useRef<Set<string>>(new Set());
+  const touchPedalsRef = useRef<{ clutch: number; brake: number; throttle: number }>({
+    clutch: 0,
+    brake: 0,
+    throttle: 0,
+  });
+  const inputRef = useRef<InputState>({
+    throttle: 0,
+    brake: 0,
+    clutch: 0,
+    steer: 0,
+    handbrake: false,
+    gamepadConnected: false,
+    gamepadName: '',
+  });
+  const prevGamepadBtnsRef = useRef<boolean[]>([]);
+
+  useEffect(() => {
+    const container = mountRef.current;
+    if (!container) return;
+
+    const isSoftwareGl = (() => {
+      const probe = document.createElement('canvas').getContext('webgl2');
+      if (!probe) return true;
+      const ext = probe.getExtension('WEBGL_debug_renderer_info');
+      const param = ext ? ext.UNMASKED_RENDERER_WEBGL : probe.RENDERER;
+      const gpu = String(probe.getParameter(param));
+      probe.getExtension('WEBGL_lose_context')?.loseContext();
+      return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    })();
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: !isSoftwareGl,
+      powerPreference: 'high-performance',
+    });
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(container.clientWidth, container.clientHeight);
+    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.domElement.style.display = 'block';
+    renderer.domElement.style.width = '100%';
+    renderer.domElement.style.height = '100%';
+
+    container.appendChild(renderer.domElement);
+
+    const handleContextLost = (e: Event) => {
+      e.preventDefault();
+    };
+    renderer.domElement.addEventListener('webglcontextlost', handleContextLost);
+
+    const scene = new THREE.Scene();
+    const w0 = container.clientWidth;
+    const h0 = Math.max(1, container.clientHeight);
+
+    const camera = new THREE.PerspectiveCamera(68, w0 / h0, 0.15, 1400);
+
+    // Mirror Cameras & RenderTargets (horizontally flipped via UV repeat.x = -1)
+    const mirrorCamRear = new THREE.PerspectiveCamera(58, 252 / 70, 0.3, 450);
+    const mirrorCamSide = new THREE.PerspectiveCamera(50, 162 / 92, 0.3, 350);
+
+    const makeRT = (rw: number, rh: number) => {
+      const rt = new THREE.WebGLRenderTarget(rw, rh, {
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+      });
+      rt.texture.colorSpace = THREE.SRGBColorSpace;
+      rt.texture.wrapS = THREE.RepeatWrapping;
+      rt.texture.repeat.x = -1;
+      rt.texture.offset.x = 1;
+      return rt;
+    };
+
+    const rearRT = makeRT(320, 90);
+    const leftRT = makeRT(200, 114);
+    const rightRT = makeRT(200, 114);
+
+    const orthoScene = new THREE.Scene();
+    const orthoCamera = new THREE.OrthographicCamera(0, w0, h0, 0, -10, 10);
+
+    const makeMirrorQuad = (rt: THREE.WebGLRenderTarget) => {
+      const geo = new THREE.PlaneGeometry(1, 1);
+      const mat = new THREE.MeshBasicMaterial({
+        map: rt.texture,
+        toneMapped: false,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      orthoScene.add(mesh);
+      return mesh;
+    };
+
+    const rearQuad = makeMirrorQuad(rearRT);
+    const leftQuad = makeMirrorQuad(leftRT);
+    const rightQuad = makeMirrorQuad(rightRT);
+
+    const positionMirrorQuads = (vw: number, vh: number) => {
+      const layout = computeMirrorLayout(vw, vh);
+      orthoCamera.left = 0;
+      orthoCamera.right = vw;
+      orthoCamera.top = vh;
+      orthoCamera.bottom = 0;
+      orthoCamera.updateProjectionMatrix();
+
+      const applyBox = (
+        mesh: THREE.Mesh,
+        box: { left: number; top: number; width: number; height: number }
+      ) => {
+        mesh.scale.set(box.width, box.height, 1);
+        mesh.position.set(
+          box.left + box.width / 2,
+          vh - box.top - box.height / 2,
+          0
+        );
+      };
+      applyBox(rearQuad, layout.rear);
+      applyBox(leftQuad, layout.left);
+      applyBox(rightQuad, layout.right);
+    };
+    positionMirrorQuads(w0, h0);
+
+    const pmremGenerator = new THREE.PMREMGenerator(renderer);
+    const roomEnv = new RoomEnvironment();
+    scene.environment = pmremGenerator.fromScene(roomEnv, 0.04).texture;
+    roomEnv.dispose();
+    pmremGenerator.dispose();
+
+    const hemiLight = new THREE.HemisphereLight(0x93c5fd, 0x3f6212, 0.85);
+    scene.add(hemiLight);
+
+    const sunLight = new THREE.DirectionalLight(0xfffbeb, 2.0);
+    sunLight.position.set(60, 110, 45);
+    sunLight.castShadow = !isSoftwareGl;
+    sunLight.shadow.mapSize.width = 2048;
+    sunLight.shadow.mapSize.height = 2048;
+    sunLight.shadow.camera.near = 5;
+    sunLight.shadow.camera.far = 260;
+    const d = 65;
+    sunLight.shadow.camera.left = -d;
+    sunLight.shadow.camera.right = d;
+    sunLight.shadow.camera.top = d;
+    sunLight.shadow.camera.bottom = -d;
+    sunLight.shadow.bias = -0.0005;
+    sunLight.shadow.normalBias = 0.02;
+    scene.add(sunLight);
+    scene.add(sunLight.target);
+
+    const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
+
+    const initialMap = MAP_DEFINITIONS[mapIdRef.current];
+    const world = buildWorld(scene, initialMap, maxAnisotropy);
+    const startSample = world.samples[0];
+    const startYaw = Math.atan2(-startSample.tangent.x, -startSample.tangent.z);
+    const physics = createInitialPhysicsState(
+      startSample.point.x + startSample.right.x * (world.roadWidth * 0.22),
+      startSample.point.y,
+      startSample.point.z + startSample.right.z * (world.roadWidth * 0.22),
+      startYaw
+    );
+    physics.wipersOn = weatherRef.current === 'rain' || weatherRef.current === 'snow';
+    physics.headlightMode =
+      weatherRef.current === 'night' || weatherRef.current === 'fog' ? 'high' : 'low';
+
+    const carRig = buildPlayerCar(carConfigRef.current, isSoftwareGl);
+    scene.add(carRig.root);
+    world.applyWeather(weatherRef.current, scene, sunLight, hemiLight, initialMap);
+
+    sceneRefs.current = {
+      scene,
+      renderer,
+      camera,
+      mirrorCamRear,
+      mirrorCamSide,
+      rearRT,
+      leftRT,
+      rightRT,
+      orthoScene,
+      orthoCamera,
+      rearQuad,
+      leftQuad,
+      rightQuad,
+      sunLight,
+      hemiLight,
+      world,
+      carRig,
+      physics,
+      isSoftwareGl,
+      maxAnisotropy,
+      garageOrbitAngle: 0.65,
+    };
+
+    if (!isSoftwareGl) {
+      renderer.compile(scene, camera);
+    }
+
+    bridgeRef.current = {
+      shiftTo: (gear) => {
+        audioEngine.init();
+        const refs = sceneRefs.current;
+        if (!refs) return;
+        const res = attemptGearShift(
+          refs.physics,
+          gear,
+          inputRef.current.clutch,
+          carConfigRef.current
+        );
+        if (res.shifted || !res.clean) audioEngine.playShiftClunk(res.clean);
+      },
+      shiftUp: () => {
+        audioEngine.init();
+        const refs = sceneRefs.current;
+        if (!refs) return;
+        const res = shiftUp(refs.physics, inputRef.current.clutch, carConfigRef.current);
+        if (res.shifted || !res.clean) audioEngine.playShiftClunk(res.clean);
+      },
+      shiftDown: () => {
+        audioEngine.init();
+        const refs = sceneRefs.current;
+        if (!refs) return;
+        const res = shiftDown(refs.physics, inputRef.current.clutch, carConfigRef.current);
+        if (res.shifted || !res.clean) audioEngine.playShiftClunk(res.clean);
+      },
+      ignite: () => {
+        audioEngine.init();
+        const refs = sceneRefs.current;
+        if (!refs) return;
+        igniteEngine(refs.physics, carConfigRef.current);
+        audioEngine.playStarter();
+      },
+      resetCar: () => {
+        const refs = sceneRefs.current;
+        if (!refs || !refs.world) return;
+        refs.world.resetActors();
+        const s0 = refs.world.samples[0];
+        const yaw = Math.atan2(-s0.tangent.x, -s0.tangent.z);
+        refs.physics = createInitialPhysicsState(
+          s0.point.x + s0.right.x * (refs.world.roadWidth * 0.22),
+          s0.point.y,
+          s0.point.z + s0.right.z * (refs.world.roadWidth * 0.22),
+          yaw
+        );
+        refs.physics.wipersOn =
+          weatherRef.current === 'rain' || weatherRef.current === 'snow';
+        refs.physics.headlightMode =
+          weatherRef.current === 'night' || weatherRef.current === 'fog' ? 'high' : 'low';
+      },
+      cycleHeadlights: () => {
+        const refs = sceneRefs.current;
+        if (!refs) return;
+        const idx = HEADLIGHT_CYCLE.indexOf(refs.physics.headlightMode);
+        refs.physics.headlightMode = HEADLIGHT_CYCLE[(idx + 1) % HEADLIGHT_CYCLE.length];
+      },
+      toggleWipers: () => {
+        const refs = sceneRefs.current;
+        if (refs) refs.physics.wipersOn = !refs.physics.wipersOn;
+      },
+      toggleBlinker: (mode) => {
+        audioEngine.init();
+        const refs = sceneRefs.current;
+        if (!refs) return;
+        toggleBlinker(refs.physics, mode);
+        if (refs.physics.blinker !== 'off') {
+          audioEngine.playBlinkerTick(true);
+        }
+      },
+      setTouchPedal: (pedal, value) => {
+        audioEngine.init();
+        touchPedalsRef.current[pedal] = Math.max(0, Math.min(1, value));
+      },
+    };
+
+    const handleResize = () => {
+      if (!container || !sceneRefs.current) return;
+      const w = container.clientWidth;
+      const h = Math.max(1, container.clientHeight);
+      sceneRefs.current.camera.aspect = w / h;
+      sceneRefs.current.camera.updateProjectionMatrix();
+      sceneRefs.current.renderer.setSize(w, h);
+      positionMirrorQuads(w, h);
+    };
+    window.addEventListener('resize', handleResize);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
+      audioEngine.init();
+      const code = e.code;
+
+      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)) {
+        e.preventDefault();
+      }
+
+      if (!e.repeat) {
+        const refs = sceneRefs.current;
+        if (refs) {
+          if (code === 'KeyE') {
+            const res = shiftUp(refs.physics, inputRef.current.clutch, carConfigRef.current);
+            if (res.shifted || !res.clean) audioEngine.playShiftClunk(res.clean);
+          } else if (code === 'KeyQ') {
+            const res = shiftDown(refs.physics, inputRef.current.clutch, carConfigRef.current);
+            if (res.shifted || !res.clean) audioEngine.playShiftClunk(res.clean);
+          } else if (code === 'KeyR') {
+            const res = attemptGearShift(
+              refs.physics,
+              'R',
+              inputRef.current.clutch,
+              carConfigRef.current
+            );
+            if (res.shifted || !res.clean) audioEngine.playShiftClunk(res.clean);
+          } else if (code === 'KeyN') {
+            const res = attemptGearShift(
+              refs.physics,
+              'N',
+              inputRef.current.clutch,
+              carConfigRef.current
+            );
+            if (res.shifted || !res.clean) audioEngine.playShiftClunk(res.clean);
+          } else if (['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6'].includes(code)) {
+            const g = code.replace('Digit', '') as GearValue;
+            const res = attemptGearShift(
+              refs.physics,
+              g,
+              inputRef.current.clutch,
+              carConfigRef.current
+            );
+            if (res.shifted || !res.clean) audioEngine.playShiftClunk(res.clean);
+          } else if (code === 'KeyV') {
+            onCycleCameraRef.current();
+          } else if (code === 'KeyM') {
+            onToggleMirrorsRef.current();
+          } else if (code === 'KeyI') {
+            igniteEngine(refs.physics, carConfigRef.current);
+            audioEngine.playStarter();
+          } else if (code === 'KeyL') {
+            const idx = HEADLIGHT_CYCLE.indexOf(refs.physics.headlightMode);
+            refs.physics.headlightMode = HEADLIGHT_CYCLE[(idx + 1) % HEADLIGHT_CYCLE.length];
+          } else if (code === 'KeyK') {
+            refs.physics.wipersOn = !refs.physics.wipersOn;
+          } else if (code === 'KeyZ') {
+            toggleBlinker(refs.physics, 'left');
+            if (refs.physics.blinker !== 'off') audioEngine.playBlinkerTick(true);
+          } else if (code === 'KeyX') {
+            toggleBlinker(refs.physics, 'right');
+            if (refs.physics.blinker !== 'off') audioEngine.playBlinkerTick(true);
+          } else if (code === 'KeyB') {
+            toggleBlinker(refs.physics, 'hazard');
+            if (refs.physics.blinker !== 'off') audioEngine.playBlinkerTick(true);
+          }
+        }
+      }
+      keysRef.current.add(code);
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      keysRef.current.delete(e.code);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+
+    let frameId = 0;
+    let lastTime = performance.now();
+    let hudAccumulator = 0;
+    let taskAccumulator = 0;
+    let mirrorFrameCount = 0;
+    let disposed = false;
+
+    function afterDraw(cb: () => void) {
+      const gl = renderer.getContext() as WebGL2RenderingContext;
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      const poll = () => {
+        if (disposed) return;
+        const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        if (state === gl.UNSIGNALED) {
+          frameId = window.setTimeout(poll, 5);
+        } else {
+          if (sync) gl.deleteSync(sync);
+          frameId = window.setTimeout(cb, 80);
+        }
+      };
+      frameId = window.setTimeout(poll, 5);
+    }
+
+    function triggerGamepadRumble(weakMag: number, strongMag: number, durationMs: number) {
+      const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+      for (let i = 0; i < pads.length; i++) {
+        const gp = pads[i];
+        const act = (
+          gp as Gamepad & {
+            vibrationActuator?: {
+              playEffect?: (
+                type: string,
+                params: {
+                  startDelay: number;
+                  duration: number;
+                  weakMagnitude: number;
+                  strongMagnitude: number;
+                }
+              ) => Promise<string>;
+            };
+          }
+        )?.vibrationActuator;
+        if (gp && act?.playEffect) {
+          try {
+            void act.playEffect('dual-rumble', {
+              startDelay: 0,
+              duration: durationMs,
+              weakMagnitude: Math.max(0, Math.min(1, weakMag)),
+              strongMagnitude: Math.max(0, Math.min(1, strongMag)),
+            });
+          } catch {
+            // ignore unsupported controllers
+          }
+          break;
+        }
+      }
+    }
+
+    const onGamepadConnected = () => {
+      audioEngine.init();
+    };
+    window.addEventListener('gamepadconnected', onGamepadConnected);
+
+    function pollInputs(dt: number) {
+      const keys = keysRef.current;
+      const touch = touchPedalsRef.current;
+      const inp = inputRef.current;
+
+      let kThrottle = keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0;
+      let kBrake = keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0;
+      // Full Clutch (Shift / C) = 1.0; Half-Clutch Bite Hold (F) = 0.50!
+      let kClutch =
+        keys.has('ShiftLeft') || keys.has('ShiftRight') || keys.has('KeyC')
+          ? 1.0
+          : keys.has('KeyF')
+            ? 0.5
+            : 0;
+
+      let kSteer = 0;
+      if (keys.has('KeyA') || keys.has('ArrowLeft')) kSteer -= 1;
+      if (keys.has('KeyD') || keys.has('ArrowRight')) kSteer += 1;
+      let handbrake = keys.has('Space');
+
+      let gpConnected = false;
+      let gpName = '';
+      const gamepads = navigator.getGamepads ? navigator.getGamepads() : [];
+      for (let i = 0; i < gamepads.length; i++) {
+        const gp = gamepads[i];
+        if (!gp || !gp.connected) continue;
+        gpConnected = true;
+        gpName = gp.id;
+
+        // Unlock WebAudio on first controller input
+        if (gp.buttons.some((b) => b.pressed || b.value > 0.1)) {
+          audioEngine.init();
+        }
+
+        // Left Stick X steering with deadzone
+        const rawSteer = gp.axes[0] || 0;
+        const axisSteer = Math.abs(rawSteer) > 0.08 ? Math.sign(rawSteer) * ((Math.abs(rawSteer) - 0.08) / 0.92) : 0;
+        if (Math.abs(axisSteer) > 0.01) kSteer = axisSteer;
+
+        // Analog triggers RT (7) / LT (6) + axis fallback for non-standard controllers
+        const r2Btn = gp.buttons[7]?.value ?? 0;
+        const l2Btn = gp.buttons[6]?.value ?? 0;
+        const axisGas = gp.mapping !== 'standard' && (gp.axes[5] ?? -1) > -0.9 ? (gp.axes[5] + 1) / 2 : 0;
+        const axisBrk = gp.mapping !== 'standard' && (gp.axes[2] ?? -1) > -0.9 ? (gp.axes[2] + 1) / 2 : 0;
+        const r2 = Math.max(r2Btn, axisGas);
+        const l2 = Math.max(l2Btn, axisBrk);
+
+        // Full clutch on LB (4); analog clutch on Right Stick Y down (axes[3] > 0.12) or D-Pad Down (13) at 50% bite
+        const l1 = gp.buttons[4]?.pressed ? 1 : 0;
+        const rStickY = gp.axes[3] ?? 0;
+        const analogClutch = rStickY > 0.12 ? Math.min(1, (rStickY - 0.12) / 0.88) : 0;
+        const dpadBite = gp.buttons[13]?.pressed ? 0.5 : 0;
+
+        if (r2 > 0.04) kThrottle = Math.max(kThrottle, r2);
+        if (l2 > 0.04) kBrake = Math.max(kBrake, l2);
+        kClutch = Math.max(kClutch, l1, analogClutch, dpadBite);
+        if (gp.buttons[2]?.pressed) handbrake = true;
+
+        const prev = prevGamepadBtnsRef.current;
+        const refs = sceneRefs.current;
+        const instantClutch = Math.max(kClutch, inp.clutch);
+        if (refs) {
+          if (gp.buttons[1]?.pressed && !prev[1]) {
+            const res = shiftUp(refs.physics, instantClutch, carConfigRef.current);
+            if (res.shifted || !res.clean) audioEngine.playShiftClunk(res.clean);
+          }
+          if (gp.buttons[0]?.pressed && !prev[0]) {
+            const res = shiftDown(refs.physics, instantClutch, carConfigRef.current);
+            if (res.shifted || !res.clean) audioEngine.playShiftClunk(res.clean);
+          }
+          if (gp.buttons[3]?.pressed && !prev[3]) {
+            onCycleCameraRef.current();
+          }
+          if (gp.buttons[5]?.pressed && !prev[5]) {
+            const idx = HEADLIGHT_CYCLE.indexOf(refs.physics.headlightMode);
+            refs.physics.headlightMode = HEADLIGHT_CYCLE[(idx + 1) % HEADLIGHT_CYCLE.length];
+          }
+          if (gp.buttons[8]?.pressed && !prev[8]) {
+            onToggleMirrorsRef.current();
+          }
+          if (gp.buttons[9]?.pressed && !prev[9]) {
+            igniteEngine(refs.physics, carConfigRef.current);
+            audioEngine.playStarter();
+          }
+          if (gp.buttons[11]?.pressed && !prev[11]) {
+            refs.physics.wipersOn = !refs.physics.wipersOn;
+          }
+          if (gp.buttons[12]?.pressed && !prev[12]) {
+            toggleBlinker(refs.physics, 'hazard');
+            audioEngine.playBlinkerTick(refs.physics.blinker !== 'off');
+          }
+          if (gp.buttons[14]?.pressed && !prev[14]) {
+            toggleBlinker(refs.physics, 'left');
+            audioEngine.playBlinkerTick(refs.physics.blinker !== 'off');
+          }
+          if (gp.buttons[15]?.pressed && !prev[15]) {
+            toggleBlinker(refs.physics, 'right');
+            audioEngine.playBlinkerTick(refs.physics.blinker !== 'off');
+          }
+        }
+        prevGamepadBtnsRef.current = gp.buttons.map((b) => b.pressed);
+        break;
+      }
+
+      const targetThrottle = Math.max(kThrottle, touch.throttle);
+      const targetBrake = Math.max(kBrake, touch.brake);
+      const targetClutch = Math.max(kClutch, touch.clutch);
+
+      const pedalRate = Math.min(1, 14 * dt);
+      inp.throttle += (targetThrottle - inp.throttle) * pedalRate;
+      inp.brake += (targetBrake - inp.brake) * pedalRate;
+      // Controlled clutch release rate so releasing glides smoothly through half-clutch bite
+      const clutchRate = targetClutch > inp.clutch ? Math.min(1, 20 * dt) : Math.min(1, 5.5 * dt);
+      inp.clutch += (targetClutch - inp.clutch) * clutchRate;
+      // Pass raw steering demand directly so physics integrates steering wheel angle by hold duration
+      inp.steer = kSteer;
+      inp.handbrake = handbrake;
+      inp.gamepadConnected = gpConnected;
+      inp.gamepadName = gpName;
+    }
+
+    function renderMirrors(
+      carRig: PlayerCarRig,
+      physics: VehiclePhysicsState,
+      sceneObj: THREE.Scene
+    ) {
+      const refs = sceneRefs.current;
+      if (!refs) return;
+
+      const prevShadowAuto = renderer.shadowMap.autoUpdate;
+      renderer.shadowMap.autoUpdate = false;
+
+      _fwdVec.set(-Math.sin(physics.heading), 0, -Math.cos(physics.heading));
+      _rightVec.set(Math.cos(physics.heading), 0, -Math.sin(physics.heading));
+
+      // 1. Center Rearview Mirror (hide player car so rear view is clear)
+      const prevVis = carRig.root.visible;
+      carRig.root.visible = false;
+      carRig.rearMirrorAnchor.getWorldPosition(_camTargetPos);
+      _camLookAt.copy(_camTargetPos).addScaledVector(_fwdVec, -35);
+      refs.mirrorCamRear.position.copy(_camTargetPos);
+      refs.mirrorCamRear.lookAt(_camLookAt);
+      renderer.setRenderTarget(refs.rearRT);
+      renderer.render(sceneObj, refs.mirrorCamRear);
+      carRig.root.visible = prevVis;
+
+      // 2. Left Side Mirror (angled slightly outward to cover blind spot + lane)
+      carRig.leftMirrorAnchor.getWorldPosition(_camTargetPos);
+      _camLookAt
+        .copy(_camTargetPos)
+        .addScaledVector(_fwdVec, -30)
+        .addScaledVector(_rightVec, -4.5);
+      refs.mirrorCamSide.position.copy(_camTargetPos);
+      refs.mirrorCamSide.lookAt(_camLookAt);
+      renderer.setRenderTarget(refs.leftRT);
+      renderer.render(sceneObj, refs.mirrorCamSide);
+
+      // 3. Right Side Mirror (angled slightly outward to cover right lane)
+      carRig.rightMirrorAnchor.getWorldPosition(_camTargetPos);
+      _camLookAt
+        .copy(_camTargetPos)
+        .addScaledVector(_fwdVec, -30)
+        .addScaledVector(_rightVec, 4.5);
+      refs.mirrorCamSide.position.copy(_camTargetPos);
+      refs.mirrorCamSide.lookAt(_camLookAt);
+      renderer.setRenderTarget(refs.rightRT);
+      renderer.render(sceneObj, refs.mirrorCamSide);
+
+      renderer.setRenderTarget(null);
+      renderer.shadowMap.autoUpdate = prevShadowAuto;
+    }
+
+    function tick() {
+      if (disposed) return;
+      const now = performance.now();
+      const rawDt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+      lastTime = now;
+
+      const refs = sceneRefs.current;
+      if (refs && refs.world && refs.carRig) {
+        const { world, carRig, physics, sunLight } = refs;
+        pollInputs(rawDt);
+
+        if (!pausedRef.current && cameraModeRef.current !== 'garage') {
+          const subSteps = 2;
+          const subDt = rawDt / subSteps;
+          let blinkerTransition = false;
+          let blinkerNowLit = false;
+          let lockHit = false;
+
+          for (let s = 0; s < subSteps; s++) {
+            const stepRes = stepVehiclePhysics(
+              physics,
+              inputRef.current,
+              carConfigRef.current,
+              weatherRef.current,
+              subDt
+            );
+            if (stepRes.blinkerTransition) {
+              blinkerTransition = true;
+              blinkerNowLit = stepRes.blinkerNowLit;
+            }
+            if (stepRes.steeringLockJustHit) {
+              lockHit = true;
+            }
+          }
+
+          if (blinkerTransition) {
+            audioEngine.playBlinkerTick(blinkerNowLit);
+          }
+          if (lockHit) {
+            audioEngine.playSteeringLockBump();
+            triggerGamepadRumble(0.35, 0.15, 70);
+          }
+
+          const closest = world.getClosestSample(physics.x, physics.z);
+          physics.y += (closest.sample.point.y - physics.y) * Math.min(1, 16 * rawDt);
+
+          let barrierImpactLabel: string | null = null;
+          let barrierCollided = false;
+
+          // Asymmetric lateral containment + real Guardrail Impact shock when slamming edge fast
+          if (closest.lateralDist > closest.maxRightOffset) {
+            const excess = closest.lateralDist - closest.maxRightOffset;
+            physics.x -= closest.sample.right.x * excess;
+            physics.z -= closest.sample.right.z * excess;
+            const vn =
+              physics.vx * closest.sample.right.x + physics.vz * closest.sample.right.z;
+            if (vn > 0) {
+              if (vn > 2.2) {
+                const sev = Math.min(1.0, vn / 14);
+                applyCollisionImpact(
+                  physics,
+                  -closest.sample.right.x * vn * 1.35,
+                  -closest.sample.right.z * vn * 1.35,
+                  sev,
+                  -0.45 * sev,
+                  0.78
+                );
+                audioEngine.playImpact(sev, 'metal');
+                triggerGamepadRumble(sev * 0.7, sev, 160);
+                barrierCollided = true;
+                barrierImpactLabel = 'Guardrail Barrier';
+              } else {
+                physics.vx -= closest.sample.right.x * vn * 1.25;
+                physics.vz -= closest.sample.right.z * vn * 1.25;
+              }
+            }
+          } else if (closest.lateralDist < -closest.maxLeftOffset) {
+            const excess = -closest.lateralDist - closest.maxLeftOffset;
+            physics.x += closest.sample.right.x * excess;
+            physics.z += closest.sample.right.z * excess;
+            const vn =
+              physics.vx * closest.sample.right.x + physics.vz * closest.sample.right.z;
+            if (vn < 0) {
+              if (-vn > 2.2) {
+                const sev = Math.min(1.0, -vn / 14);
+                applyCollisionImpact(
+                  physics,
+                  -closest.sample.right.x * vn * 1.35,
+                  -closest.sample.right.z * vn * 1.35,
+                  sev,
+                  0.45 * sev,
+                  0.78
+                );
+                audioEngine.playImpact(sev, 'metal');
+                triggerGamepadRumble(sev * 0.7, sev, 160);
+                barrierCollided = true;
+                barrierImpactLabel = 'Guardrail Barrier';
+              } else {
+                physics.vx -= closest.sample.right.x * vn * 1.25;
+                physics.vz -= closest.sample.right.z * vn * 1.25;
+              }
+            }
+          }
+
+          const speedMs = Math.hypot(physics.vx, physics.vz);
+          const speedKmh = Math.round(speedMs * 3.6);
+          const activeFacility = closest.activeFacility
+            ? { ...closest.activeFacility, isStopped: speedKmh <= 5 }
+            : null;
+
+          // Refuel at 24H Fuel Stations or recover driver stamina at Rest Areas when stopped
+          if (activeFacility?.isStopped) {
+            if (activeFacility.kind === 'fuel') {
+              physics.fuelPct = Math.min(100, physics.fuelPct + 24 * rawDt);
+            } else if (activeFacility.kind === 'rest') {
+              physics.restPct = Math.min(100, physics.restPct + 26 * rawDt);
+            }
+          }
+
+          const trafficRes = world.updateTraffic(
+            rawDt,
+            physics.x,
+            physics.z,
+            physics.heading,
+            closest.sample.s,
+            physics.vx,
+            physics.vz,
+            closest.onBranchId
+          );
+          if (trafficRes.collided) {
+            applyCollisionImpact(
+              physics,
+              trafficRes.collisionImpulseX,
+              trafficRes.collisionImpulseZ,
+              trafficRes.collisionSeverity,
+              trafficRes.collisionYawTorque,
+              trafficRes.impactSurface === 'cone' ? 0.92 : 0.48
+            );
+            audioEngine.playImpact(trafficRes.collisionSeverity, trafficRes.impactSurface);
+            triggerGamepadRumble(
+              trafficRes.collisionSeverity * 0.85,
+              trafficRes.collisionSeverity,
+              trafficRes.impactSurface === 'cone' ? 90 : 210
+            );
+          }
+
+          if (
+            trafficRes.accidentEvent &&
+            (trafficRes.accidentEvent.category === 'pedestrian' ||
+              trafficRes.accidentEvent.category === 'cyclist')
+          ) {
+            audioEngine.playCasualtyAlert(trafficRes.accidentEvent.outcome);
+          }
+
+          const anyCollided = trafficRes.collided || barrierCollided;
+          const impactLabel = trafficRes.impactLabel || barrierImpactLabel;
+          const accidentEvent =
+            trafficRes.accidentEvent ||
+            (barrierCollided && speedKmh >= 18
+              ? {
+                  category: 'property' as AccidentCategory,
+                  outcome: 'minor' as AccidentOutcome,
+                  label: 'Guardrail Barrier',
+                  speedKmh,
+                  marksDeducted: 5,
+                }
+              : null);
+
+          world.updateWeatherParticles(
+            weatherRef.current,
+            physics.x,
+            physics.y,
+            physics.z,
+            rawDt
+          );
+
+          taskAccumulator += rawDt;
+          hudAccumulator += rawDt;
+          if (
+            taskAccumulator >= 0.08 ||
+            trafficRes.newOvertakes > 0 ||
+            anyCollided ||
+            Boolean(accidentEvent) ||
+            Boolean(trafficRes.diversionAlert) ||
+            Boolean(trafficRes.hazardWarning)
+          ) {
+            taskAccumulator = 0;
+            const activeMap = MAP_DEFINITIONS[mapIdRef.current];
+            const currentZone = getZoneAtS(activeMap.zones, closest.sample.s);
+            onTaskEventRef.current({
+              trackS: closest.sample.s,
+              speedKmh,
+              newOvertakes: trafficRes.newOvertakes,
+              collided: anyCollided,
+              currentZone,
+              activeFacility,
+              upcomingIntersection: closest.upcomingIntersection,
+              diversionPrompt: closest.diversionPrompt,
+              diversionAlert: trafficRes.diversionAlert,
+              hazardWarning: trafficRes.hazardWarning,
+              impactLabel,
+              accidentEvent,
+            });
+          }
+        } else {
+          hudAccumulator += rawDt;
+        }
+
+        // Sync 3D Car Rig transforms (including shaky engine strain shudder)
+        carRig.root.position.set(physics.x, physics.y, physics.z);
+        carRig.root.rotation.set(0, physics.heading, 0);
+        carRig.chassisGroup.position.y = physics.shakeY;
+        carRig.chassisGroup.rotation.set(
+          physics.pitchRad + physics.shakePitch,
+          0,
+          physics.rollRad + physics.shakeRoll
+        );
+
+        carRig.wheelPivots.flSteer.rotation.y = physics.steerAngle;
+        carRig.wheelPivots.frSteer.rotation.y = physics.steerAngle;
+        carRig.wheelPivots.flSpin.rotation.x = -physics.wheelRotation;
+        carRig.wheelPivots.frSpin.rotation.x = -physics.wheelRotation;
+        carRig.wheelPivots.rlSpin.rotation.x = -physics.wheelRotation;
+        carRig.wheelPivots.rrSpin.rotation.x = -physics.wheelRotation;
+
+        // Multi-turn 3D steering wheel (±540° = ±3π rad) + subtle shake/lock vibration
+        const wheelJitter =
+          physics.engineShake > 0.1
+            ? Math.sin(physics.shakePhase * 1.7) * physics.engineShake * 0.09
+            : 0;
+        carRig.steeringWheel.rotation.z =
+          -physics.steerWheelNorm * Math.PI * 3 + wheelJitter;
+
+        const sweep = physics.wipersOn
+          ? (Math.sin(physics.wiperPhase) * 0.5 + 0.5) * 1.15
+          : 0;
+        carRig.wiperLeft.rotation.z = sweep;
+        carRig.wiperRight.rotation.z = sweep;
+
+        // 3-Mode Headlights & Fog Lamps
+        const darkEnv =
+          weatherRef.current === 'night' ||
+          weatherRef.current === 'fog' ||
+          weatherRef.current === 'rain';
+
+        if (physics.headlightMode === 'off') {
+          carRig.headlightLeft.intensity = 0;
+          carRig.headlightRight.intensity = 0;
+          carRig.headlightBulbMat.emissiveIntensity = 0.1;
+          carRig.fogLightLeft.intensity = 0;
+          carRig.fogLightRight.intensity = 0;
+          carRig.fogBulbMat.emissiveIntensity = 0.1;
+        } else if (physics.headlightMode === 'low') {
+          const beamInt = darkEnv ? 52 : 24;
+          carRig.headlightLeft.intensity = beamInt;
+          carRig.headlightRight.intensity = beamInt;
+          carRig.headlightLeft.distance = 95;
+          carRig.headlightRight.distance = 95;
+          carRig.headlightLeft.target.position.z = -30;
+          carRig.headlightRight.target.position.z = -30;
+          carRig.headlightBulbMat.emissiveIntensity = 2.4;
+          carRig.fogLightLeft.intensity = darkEnv ? 18 : 0;
+          carRig.fogLightRight.intensity = darkEnv ? 18 : 0;
+          carRig.fogBulbMat.emissiveIntensity = darkEnv ? 1.5 : 0.2;
+        } else {
+          // High Beams + Full Fog Lamps
+          const hiInt = darkEnv ? 95 : 44;
+          carRig.headlightLeft.intensity = hiInt;
+          carRig.headlightRight.intensity = hiInt;
+          carRig.headlightLeft.distance = 170;
+          carRig.headlightRight.distance = 170;
+          carRig.headlightLeft.target.position.z = -58;
+          carRig.headlightRight.target.position.z = -58;
+          carRig.headlightBulbMat.emissiveIntensity = 3.8;
+          carRig.fogLightLeft.intensity = darkEnv ? 46 : 24;
+          carRig.fogLightRight.intensity = darkEnv ? 46 : 24;
+          carRig.fogBulbMat.emissiveIntensity = 3.2;
+        }
+
+        // Taillights & Turn Signal Blinkers
+        carRig.taillightMaterial.emissiveIntensity =
+          inputRef.current.brake > 0.05 || inputRef.current.handbrake
+            ? 3.4
+            : physics.headlightMode !== 'off'
+              ? 1.15
+              : 0.45;
+
+        const leftActive =
+          (physics.blinker === 'left' || physics.blinker === 'hazard') && physics.blinkerLit;
+        const rightActive =
+          (physics.blinker === 'right' || physics.blinker === 'hazard') && physics.blinkerLit;
+        carRig.leftBlinkerMat.emissiveIntensity = leftActive ? 3.8 : 0.1;
+        carRig.rightBlinkerMat.emissiveIntensity = rightActive ? 3.8 : 0.1;
+
+        const isCockpit = cameraModeRef.current === 'cockpit';
+        carRig.exteriorHideInCockpit.forEach((obj) => {
+          obj.visible = !isCockpit;
+        });
+
+        sunLight.position.set(physics.x + 55, physics.y + 95, physics.z + 40);
+        sunLight.target.position.set(physics.x, physics.y, physics.z);
+        sunLight.target.updateMatrixWorld();
+
+        const speedKmh = Math.hypot(physics.vx, physics.vz) * 3.6;
+        const targetFov = isCockpit
+          ? 72 + Math.min(10, speedKmh * 0.05)
+          : 64 + Math.min(12, speedKmh * 0.06);
+        if (Math.abs(camera.fov - targetFov) > 0.05) {
+          camera.fov += (targetFov - camera.fov) * Math.min(1, 6 * rawDt);
+          camera.updateProjectionMatrix();
+        }
+
+        if (cameraModeRef.current === 'cockpit') {
+          carRig.cockpitAnchor.getWorldPosition(_camTargetPos);
+          camera.position.copy(_camTargetPos);
+          _fwdVec.set(-Math.sin(physics.heading), 0, -Math.cos(physics.heading));
+          _camLookAt
+            .copy(_camTargetPos)
+            .addScaledVector(_fwdVec, 24)
+            .addScaledVector(_upVec, -0.55 + (physics.pitchRad + physics.shakePitch) * 6);
+          camera.lookAt(_camLookAt);
+          camera.rotateZ(-(physics.rollRad + physics.shakeRoll) * 0.65);
+        } else if (cameraModeRef.current === 'hood') {
+          carRig.hoodAnchor.getWorldPosition(_camTargetPos);
+          camera.position.copy(_camTargetPos);
+          _fwdVec.set(-Math.sin(physics.heading), 0, -Math.cos(physics.heading));
+          _camLookAt.copy(_camTargetPos).addScaledVector(_fwdVec, 24);
+          camera.lookAt(_camLookAt);
+        } else if (cameraModeRef.current === 'garage') {
+          refs.garageOrbitAngle += rawDt * 0.35;
+          carRig.root.getWorldPosition(_carWorldPos);
+          const radius = 5.4;
+          _camTargetPos.set(
+            _carWorldPos.x + Math.cos(refs.garageOrbitAngle) * radius,
+            _carWorldPos.y + 1.9,
+            _carWorldPos.z + Math.sin(refs.garageOrbitAngle) * radius
+          );
+          camera.position.lerp(_camTargetPos, Math.min(1, 6 * rawDt));
+          _camLookAt.set(_carWorldPos.x, _carWorldPos.y + 0.72, _carWorldPos.z);
+          camera.lookAt(_camLookAt);
+        } else {
+          carRig.chaseAnchor.getWorldPosition(_camTargetPos);
+          carRig.root.getWorldPosition(_carWorldPos);
+          camera.position.lerp(_camTargetPos, Math.min(1, 9.5 * rawDt));
+          _fwdVec.set(-Math.sin(physics.heading), 0, -Math.cos(physics.heading));
+          _camLookAt
+            .copy(_carWorldPos)
+            .addScaledVector(_fwdVec, 6)
+            .addScaledVector(_upVec, 1.0);
+          camera.lookAt(_camLookAt);
+        }
+
+        audioEngine.update({
+          rpm: physics.rpm,
+          redline: extractTelemetry(physics, inputRef.current, carConfigRef.current).redlineRpm,
+          throttle: inputRef.current.throttle,
+          engineRunning: physics.engineRunning,
+          chassis: carConfigRef.current.chassis,
+          slip: physics.wheelSlip,
+          speedKmh,
+          isRaining: weatherRef.current === 'rain',
+          engineShake: physics.engineShake,
+          strainReason: physics.engineStrainReason,
+        });
+
+        if (hudAccumulator >= 0.045) {
+          hudAccumulator = 0;
+          onTelemetryRef.current(
+            extractTelemetry(physics, inputRef.current, carConfigRef.current),
+            inputRef.current.gamepadConnected,
+            inputRef.current.gamepadName
+          );
+        }
+
+        const showMirrors =
+          mirrorsEnabledRef.current &&
+          cameraModeRef.current !== 'garage' &&
+          !pausedRef.current;
+
+        if (showMirrors) {
+          mirrorFrameCount++;
+          if (!isSoftwareGl || mirrorFrameCount % 2 === 1) {
+            renderMirrors(carRig, physics, scene);
+          }
+        }
+
+        renderer.setRenderTarget(null);
+        renderer.render(scene, camera);
+
+        if (showMirrors) {
+          const prevAutoClear = renderer.autoClear;
+          renderer.autoClear = false;
+          renderer.clearDepth();
+          renderer.render(refs.orthoScene, refs.orthoCamera);
+          renderer.autoClear = prevAutoClear;
+        }
+      } else {
+        renderer.render(scene, camera);
+      }
+
+      if (isSoftwareGl) afterDraw(tick);
+      else frameId = requestAnimationFrame(tick);
+    }
+
+    tick();
+
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
+      window.removeEventListener('resize', handleResize);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('gamepadconnected', onGamepadConnected);
+      renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
+      rearRT.dispose();
+      leftRT.dispose();
+      rightRT.dispose();
+      sceneRefs.current?.carRig?.dispose();
+      sceneRefs.current?.world?.dispose();
+      renderer.dispose();
+      if (container.contains(renderer.domElement)) {
+        container.removeChild(renderer.domElement);
+      }
+      sceneRefs.current = null;
+    };
+  }, [bridgeRef]);
+
+  // Rebuild Car when visual/chassis customization changes
+  useEffect(() => {
+    const refs = sceneRefs.current;
+    if (!refs) return;
+    if (refs.carRig) {
+      refs.scene.remove(refs.carRig.root);
+      refs.carRig.dispose();
+    }
+    const nextCar = buildPlayerCar(carConfig, refs.isSoftwareGl);
+    refs.scene.add(nextCar.root);
+    refs.carRig = nextCar;
+  }, [
+    carConfig.chassis,
+    carConfig.paintColor,
+    carConfig.stripeColor,
+    carConfig.finish,
+    carConfig.rimStyle,
+    carConfig.spoiler,
+  ]);
+
+  // Rebuild World when Map changes
+  useEffect(() => {
+    const refs = sceneRefs.current;
+    if (!refs) return;
+    if (refs.world) {
+      refs.world.dispose();
+    }
+    const mapDef = MAP_DEFINITIONS[mapId];
+    const nextWorld = buildWorld(refs.scene, mapDef, refs.maxAnisotropy);
+    refs.world = nextWorld;
+
+    const s0 = nextWorld.samples[0];
+    const yaw = Math.atan2(-s0.tangent.x, -s0.tangent.z);
+    refs.physics = createInitialPhysicsState(
+      s0.point.x + s0.right.x * (nextWorld.roadWidth * 0.22),
+      s0.point.y,
+      s0.point.z + s0.right.z * (nextWorld.roadWidth * 0.22),
+      yaw
+    );
+    refs.physics.wipersOn = weather === 'rain' || weather === 'snow';
+    refs.physics.headlightMode =
+      weather === 'night' || weather === 'fog' ? 'high' : 'low';
+    nextWorld.applyWeather(weather, refs.scene, refs.sunLight, refs.hemiLight, mapDef);
+  }, [mapId]);
+
+  // Update Weather dynamically & auto-switch lights in Night / Fog
+  useEffect(() => {
+    const refs = sceneRefs.current;
+    if (!refs || !refs.world) return;
+    const mapDef = MAP_DEFINITIONS[mapId];
+    refs.world.applyWeather(weather, refs.scene, refs.sunLight, refs.hemiLight, mapDef);
+    refs.physics.wipersOn = weather === 'rain' || weather === 'snow';
+    if (weather === 'night' || weather === 'fog') {
+      refs.physics.headlightMode = 'high';
+    } else if (weather === 'rain') {
+      refs.physics.headlightMode = 'low';
+    }
+  }, [weather, mapId]);
+
+  return <div ref={mountRef} className="w-full h-full relative" />;
+};
