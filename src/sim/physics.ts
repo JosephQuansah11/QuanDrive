@@ -499,7 +499,13 @@ export function stepVehiclePhysics(
     const torqueFactor = getTorqueCurveFactor(state.rpm, spec.idleRpm, spec.redlineRpm);
 
     const idleCreepTargetMs =
-      state.gear === 'R' ? -1.6 : state.gear === '1' ? 1.9 : state.gear === '2' ? 3.2 : 1.6;
+      state.gear === 'R'
+        ? -3.6
+        : state.gear === '1'
+          ? 4.6
+          : state.gear === '2'
+            ? 7.2
+            : 5.0;
 
     const needsIdleCreep =
       state.gear !== 'N' &&
@@ -509,12 +515,21 @@ export function stepVehiclePhysics(
       (state.gear === 'R' ? vForward > idleCreepTargetMs : vForward < idleCreepTargetMs);
 
     const engineBrakeRatio =
-      Math.abs(vForward) > Math.abs(idleCreepTargetMs) + 0.6 && shapedThrottle < 0.04
+      !needsIdleCreep &&
+      Math.abs(vForward) > Math.abs(idleCreepTargetMs) + 0.6 &&
+      shapedThrottle < 0.04
         ? -0.16 * (1 - shapedThrottle)
         : 0;
 
+    const creepSpeedGap = needsIdleCreep
+      ? Math.max(0, Math.abs(idleCreepTargetMs - vForward) / Math.max(1, Math.abs(idleCreepTargetMs)))
+      : 0;
+
     const idleGovernorBoost = needsIdleCreep
-      ? Math.max(0.2, (spec.idleRpm - state.rpm + 260) / 880)
+      ? Math.max(
+          0.42 + creepSpeedGap * 0.36,
+          (spec.idleRpm - state.rpm + 380) / 800
+        )
       : 0;
 
     const curSpeedKmh = speedMs * 3.6;
@@ -537,28 +552,38 @@ export function stepVehiclePhysics(
     const engineTorque = spec.peakTorqueNm * torqueFactor * netThrottleFactor;
 
     const freeRevTarget =
-      spec.idleRpm + shapedThrottle * (spec.redlineRpm - spec.idleRpm + 220);
+      spec.idleRpm +
+      (needsIdleCreep ? 260 + creepSpeedGap * 220 : 0) +
+      shapedThrottle * (spec.redlineRpm - spec.idleRpm + 220);
 
     const flywheelRate =
       input.accelMode === 'rapid' ? 6.2 : shapedThrottle > 0.05 ? 3.6 : 2.8;
     let nextRpm = state.rpm + (freeRevTarget - state.rpm) * Math.min(1, flywheelRate * dt);
 
     if (state.gear !== 'N' && clutchEngage > 0.02) {
-      const minCushionRpm = inHalfClutchBite ? spec.idleRpm * 0.78 : 120;
+      const minCushionRpm = inHalfClutchBite ? spec.idleRpm * 0.92 : 120;
       const targetCoupled = Math.max(minCushionRpm, coupledEngineRpm);
-      const couplingStrength = clutchEngage * (inHalfClutchBite ? 0.55 : 0.88);
+      const couplingStrength = clutchEngage * (inHalfClutchBite ? 0.48 : 0.88);
       nextRpm = nextRpm * (1 - couplingStrength) + targetCoupled * couplingStrength;
 
       const slipBoost = Math.max(0, Math.min(1.0, (state.rpm - coupledEngineRpm) / 2400));
+      const biteDriveFloor = needsIdleCreep
+        ? spec.peakTorqueNm * (0.48 + creepSpeedGap * 0.24)
+        : 0;
       const effectiveEngineTorque =
         shapedThrottle > 0.04
           ? Math.max(
               engineTorque,
-              spec.peakTorqueNm * 0.32 * slipBoost * shapedThrottle * learnerTorqueScale
+              biteDriveFloor,
+              spec.peakTorqueNm * (inHalfClutchBite ? 0.46 : 0.32) * slipBoost * shapedThrottle * learnerTorqueScale
             )
-          : engineTorque;
+          : Math.max(engineTorque, biteDriveFloor);
 
-      driveTorqueWheel = effectiveEngineTorque * totalRatio * clutchEngage * 0.88;
+      driveTorqueWheel =
+        effectiveEngineTorque *
+        totalRatio *
+        clutchEngage *
+        (inHalfClutchBite ? 1.05 : 0.88);
     }
 
     if (nextRpm > spec.redlineRpm) {
