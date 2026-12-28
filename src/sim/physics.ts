@@ -398,7 +398,8 @@ export function stepVehiclePhysics(
 
   // Progressive Duration-Based Steering Integration (-1..+1 = ±540° steering wheel)
   const prevLockSide = state.steeringLockSide;
-  const steerTurnRate = 1.05 * config.steeringSensitivity; // ~0.95s center-to-full-lock
+  const sharpness = Math.max(0.45, Math.min(1.65, config.steeringSensitivity));
+  const steerTurnRate = 1.05 * sharpness; // scaled by pre-drive steering sharpness
 
   if (Math.abs(input.steer) > 0.04) {
     state.steerWheelNorm = Math.max(
@@ -432,9 +433,14 @@ export function stepVehiclePhysics(
   const steeringLockJustHit =
     state.steeringLockSide !== 'none' && prevLockSide === 'none';
 
+  // Higher sharpness makes center turn-in crisper; lower sharpness softens small inputs
+  const curveExp = Math.max(0.75, Math.min(1.45, 1.35 - sharpness * 0.35));
+  const shapedSteer =
+    Math.sign(state.steerWheelNorm) * Math.pow(Math.abs(state.steerWheelNorm), curveExp);
+  const steerResponse = 9 + sharpness * 5.5;
   const targetSteerAngle =
-    (-state.steerWheelNorm * spec.maxSteerRad) / (1 + speedMs * 0.015);
-  state.steerAngle += (targetSteerAngle - state.steerAngle) * Math.min(1, 14 * dt);
+    (-shapedSteer * spec.maxSteerRad) / (1 + speedMs * 0.015);
+  state.steerAngle += (targetSteerAngle - state.steerAngle) * Math.min(1, steerResponse * dt);
 
   const gearRatio = BASE_GEAR_RATIOS[state.gear];
   const finalDrive = FINAL_DRIVE_MULTIPLIER[config.gearRatio];
@@ -493,7 +499,7 @@ export function stepVehiclePhysics(
     const torqueFactor = getTorqueCurveFactor(state.rpm, spec.idleRpm, spec.redlineRpm);
 
     const idleCreepTargetMs =
-      state.gear === 'R' ? -2.8 : state.gear === '1' ? 3.4 : state.gear === '2' ? 5.2 : 2.0;
+      state.gear === 'R' ? -1.6 : state.gear === '1' ? 1.9 : state.gear === '2' ? 3.2 : 1.6;
 
     const needsIdleCreep =
       state.gear !== 'N' &&
@@ -503,17 +509,29 @@ export function stepVehiclePhysics(
       (state.gear === 'R' ? vForward > idleCreepTargetMs : vForward < idleCreepTargetMs);
 
     const engineBrakeRatio =
-      Math.abs(vForward) > Math.abs(idleCreepTargetMs) + 0.8 && shapedThrottle < 0.04
-        ? -0.14 * (1 - shapedThrottle)
+      Math.abs(vForward) > Math.abs(idleCreepTargetMs) + 0.6 && shapedThrottle < 0.04
+        ? -0.16 * (1 - shapedThrottle)
         : 0;
 
     const idleGovernorBoost = needsIdleCreep
-      ? Math.max(0.28, (spec.idleRpm - state.rpm + 350) / 800)
+      ? Math.max(0.2, (spec.idleRpm - state.rpm + 260) / 880)
       : 0;
+
+    const curSpeedKmh = speedMs * 3.6;
+    const learnerTorqueScale =
+      state.gear === 'N'
+        ? 0
+        : input.accelMode === 'rapid'
+          ? curSpeedKmh < 70
+            ? 0.56 + (curSpeedKmh / 70) * 0.24
+            : Math.min(1.0, 0.8 + ((curSpeedKmh - 70) / 55) * 0.2)
+          : curSpeedKmh < 70
+            ? 0.36 + (curSpeedKmh / 70) * 0.22
+            : Math.min(0.92, 0.58 + ((curSpeedKmh - 70) / 55) * 0.34);
 
     const netThrottleFactor = Math.max(
       engineBrakeRatio,
-      shapedThrottle * 0.94 + idleGovernorBoost
+      shapedThrottle * 0.88 * learnerTorqueScale + idleGovernorBoost
     );
 
     const engineTorque = spec.peakTorqueNm * torqueFactor * netThrottleFactor;
@@ -522,7 +540,7 @@ export function stepVehiclePhysics(
       spec.idleRpm + shapedThrottle * (spec.redlineRpm - spec.idleRpm + 220);
 
     const flywheelRate =
-      input.accelMode === 'rapid' ? 8.2 : shapedThrottle > 0.05 ? 4.8 : 3.2;
+      input.accelMode === 'rapid' ? 6.2 : shapedThrottle > 0.05 ? 3.6 : 2.8;
     let nextRpm = state.rpm + (freeRevTarget - state.rpm) * Math.min(1, flywheelRate * dt);
 
     if (state.gear !== 'N' && clutchEngage > 0.02) {
@@ -531,13 +549,16 @@ export function stepVehiclePhysics(
       const couplingStrength = clutchEngage * (inHalfClutchBite ? 0.55 : 0.88);
       nextRpm = nextRpm * (1 - couplingStrength) + targetCoupled * couplingStrength;
 
-      const slipBoost = Math.max(0, Math.min(1.15, (state.rpm - coupledEngineRpm) / 2200));
+      const slipBoost = Math.max(0, Math.min(1.0, (state.rpm - coupledEngineRpm) / 2400));
       const effectiveEngineTorque =
         shapedThrottle > 0.04
-          ? Math.max(engineTorque, spec.peakTorqueNm * 0.42 * slipBoost * shapedThrottle)
+          ? Math.max(
+              engineTorque,
+              spec.peakTorqueNm * 0.32 * slipBoost * shapedThrottle * learnerTorqueScale
+            )
           : engineTorque;
 
-      driveTorqueWheel = effectiveEngineTorque * totalRatio * clutchEngage * 0.92;
+      driveTorqueWheel = effectiveEngineTorque * totalRatio * clutchEngage * 0.88;
     }
 
     if (nextRpm > spec.redlineRpm) {
@@ -700,6 +721,15 @@ export function stepVehiclePhysics(
     (0.85 + config.suspensionStiffness * 0.15) *
     (handbrakeEngaged ? 0.38 : 1.0);
 
+  const speedKmhForPace = Math.abs(nextVForward) * 3.6;
+  const motionPace =
+    speedKmhForPace <= 30
+      ? 0.48
+      : speedKmhForPace <= 70
+        ? 0.48 + ((speedKmhForPace - 30) / 40) * 0.24
+        : Math.min(0.96, 0.72 + ((speedKmhForPace - 70) / 45) * 0.24);
+  const dtWorld = dt * motionPace;
+
   let nextVLateral = vLateral;
   let nextHeading = state.heading;
 
@@ -712,7 +742,7 @@ export function stepVehiclePhysics(
     const clampedYawRate = Math.max(-maxYawRate, Math.min(maxYawRate, targetYawRate));
 
     state.yawRate += (clampedYawRate - state.yawRate) * Math.min(1, 10 * dt);
-    nextHeading += state.yawRate * dt;
+    nextHeading += state.yawRate * dtWorld;
 
     const latDecay = Math.exp(-cornerStiffness * dt);
     const centrifugalSlide =
@@ -732,10 +762,10 @@ export function stepVehiclePhysics(
   state.vz = nFwdZ * nextVForward + nRightZ * nextVLateral;
   state.heading = nextHeading;
 
-  state.x += state.vx * dt;
-  state.z += state.vz * dt;
-  state.distanceMeters += Math.hypot(state.vx, state.vz) * dt;
-  state.wheelRotation += (nextVForward / spec.wheelRadius) * dt;
+  state.x += state.vx * dtWorld;
+  state.z += state.vz * dtWorld;
+  state.distanceMeters += Math.hypot(state.vx, state.vz) * dtWorld;
+  state.wheelRotation += (nextVForward / spec.wheelRadius) * dtWorld;
 
   const latSlip = Math.min(1.5, Math.abs(nextVLateral) / 6.5);
   const powerSlip = Math.abs(driveForce) > maxTireLongForce * 0.92 ? 0.45 : 0;

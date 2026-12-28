@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRight, Flag, RotateCcw, TimerOff, Trophy } from 'lucide-react';
 import { CockpitHUD } from './components/CockpitHUD';
+import { CockpitInteriorOverlay } from './components/CockpitInteriorOverlay';
 import { GarageModal } from './components/GarageModal';
 import { MapSelectorModal } from './components/MapSelectorModal';
 import { PedalsAndShifter } from './components/PedalsAndShifter';
+import { PreDriveSetupModal } from './components/PreDriveSetupModal';
 import { SimCommandBridge, SimulatorCanvas } from './components/SimulatorCanvas';
 import { WindshieldOverlay } from './components/WindshieldOverlay';
+import { useTiltSteering } from './hooks/useTiltSteering';
 import { audioEngine } from './sim/audio';
 import {
   CHASSIS_SPECS,
@@ -84,9 +87,11 @@ export default function App() {
   const [mirrorsEnabled, setMirrorsEnabled] = useState<boolean>(true);
   const [showGarage, setShowGarage] = useState(false);
   const [showMaps, setShowMaps] = useState(false);
+  const [showPreDrive, setShowPreDrive] = useState(true);
   const [muted, setMuted] = useState(false);
   const [gamepadConnected, setGamepadConnected] = useState(false);
   const [gamepadName, setGamepadName] = useState('');
+  const tilt = useTiltSteering();
 
   const [tasks, setTasks] = useState<MapTask[]>(() => buildInitialTasks('practice'));
   const [timeRemainingSec, setTimeRemainingSec] = useState<number>(
@@ -114,6 +119,8 @@ export default function App() {
     name: string;
     signal: 'green' | 'amber' | 'red';
     distMeters: number;
+    turnDirection?: 'straight' | 'left' | 'right';
+    turnLabel?: string;
   } | null>(null);
   const [diversionPrompt, setDiversionPrompt] = useState<{
     name: string;
@@ -173,7 +180,13 @@ export default function App() {
   }, [progress]);
 
   useEffect(() => {
-    if (mapId === 'practice' || showGarage || showMaps || runOutcome !== 'none') {
+    if (
+      mapId === 'practice' ||
+      showPreDrive ||
+      showGarage ||
+      showMaps ||
+      runOutcome !== 'none'
+    ) {
       return;
     }
 
@@ -199,7 +212,7 @@ export default function App() {
     }, 250);
 
     return () => window.clearInterval(timer);
-  }, [mapId, mapDef, showGarage, showMaps, runOutcome]);
+  }, [mapId, mapDef, showPreDrive, showGarage, showMaps, runOutcome]);
 
   useEffect(() => {
     if (!collisionBanner) return;
@@ -227,6 +240,7 @@ export default function App() {
     setCompletionTimeSec(0);
     setShowMaps(false);
     setShowGarage(false);
+    setShowPreDrive(false);
     setCameraMode('cockpit');
     setCurrentZone(def.zones[0] ?? null);
     setActiveFacility(null);
@@ -293,6 +307,8 @@ export default function App() {
         name: string;
         signal: 'green' | 'amber' | 'red';
         distMeters: number;
+        turnDirection?: 'straight' | 'left' | 'right';
+        turnLabel?: string;
       } | null;
       diversionPrompt: {
         name: string;
@@ -519,6 +535,37 @@ export default function App() {
     setMuted(next);
   }, [muted]);
 
+  const handleChooseJunctionDirection = useCallback(
+    (dir: 'left' | 'straight' | 'right') => {
+      if (dir === 'left') {
+        if (telemetry.blinker !== 'left') {
+          bridgeRef.current?.toggleBlinker('left');
+        }
+        setRoadAlertBanner({
+          text: 'Junction Plan: Turn Left — Left Blinker ON',
+          tone: 'info',
+        });
+      } else if (dir === 'right') {
+        if (telemetry.blinker !== 'right') {
+          bridgeRef.current?.toggleBlinker('right');
+        }
+        setRoadAlertBanner({
+          text: 'Junction Plan: Turn Right — Right Blinker ON',
+          tone: 'info',
+        });
+      } else {
+        if (telemetry.blinker === 'left' || telemetry.blinker === 'right') {
+          bridgeRef.current?.toggleBlinker(telemetry.blinker);
+        }
+        setRoadAlertBanner({
+          text: 'Junction Plan: Continue Straight Ahead',
+          tone: 'info',
+        });
+      }
+    },
+    [telemetry.blinker]
+  );
+
   const nextStageId = NEXT_MAP[mapId];
 
   return (
@@ -529,7 +576,8 @@ export default function App() {
         cameraMode={cameraMode}
         mirrorsEnabled={mirrorsEnabled}
         carConfig={progress.carConfig}
-        paused={showMaps || runOutcome !== 'none'}
+        paused={showPreDrive || showMaps || runOutcome !== 'none'}
+        tiltSteer={tilt.tiltEnabled ? tilt.tiltSteer : 0}
         onTelemetry={handleTelemetry}
         onTaskEvent={handleTaskEvent}
         onCycleCamera={handleCycleCamera}
@@ -537,7 +585,7 @@ export default function App() {
         bridgeRef={bridgeRef}
       />
 
-      {!showGarage && !showMaps && runOutcome === 'none' && (
+      {!showGarage && !showMaps && !showPreDrive && runOutcome === 'none' && (
         <WindshieldOverlay
           buildup={telemetry.windshieldBuildup}
           kind={telemetry.windshieldKind}
@@ -550,7 +598,23 @@ export default function App() {
         />
       )}
 
-      {!showGarage && (
+      {cameraMode === 'cockpit' &&
+        !showGarage &&
+        !showMaps &&
+        !showPreDrive &&
+        runOutcome === 'none' && (
+          <CockpitInteriorOverlay
+            telemetry={telemetry}
+            weather={weather}
+            currentZone={currentZone}
+            onCycleLights={() => bridgeRef.current?.cycleHeadlights()}
+            onToggleWipers={() => bridgeRef.current?.toggleWipers()}
+            onToggleBlinker={(m) => bridgeRef.current?.toggleBlinker(m)}
+            onHorn={() => bridgeRef.current?.honkHorn()}
+          />
+        )}
+
+      {!showGarage && !showPreDrive && (
         <CockpitHUD
           mapDef={mapDef}
           weather={weather}
@@ -579,6 +643,7 @@ export default function App() {
           onToggleWipers={() => bridgeRef.current?.toggleWipers()}
           onToggleMute={handleToggleMute}
           onSelectPracticeStep={setPracticeLessonIdx}
+          onChooseJunctionDirection={handleChooseJunctionDirection}
         />
       )}
 
@@ -625,11 +690,21 @@ export default function App() {
           </div>
         )}
 
-      {!showGarage && !showMaps && runOutcome === 'none' && (
+      {!collisionBanner && !roadAlertBanner && tilt.tiltMessage && !showGarage && !showMaps && (
+        <div className="pointer-events-none fixed left-1/2 top-20 z-30 -translate-x-1/2 rounded-xl border border-sky-500/50 bg-zinc-950/92 px-3.5 py-1.5 text-center text-xs font-medium text-sky-200 shadow-xl max-w-[90vw]">
+          {tilt.tiltMessage}
+        </div>
+      )}
+
+      {!showGarage && !showMaps && !showPreDrive && runOutcome === 'none' && (
         <PedalsAndShifter
           telemetry={telemetry}
+          cameraMode={cameraMode}
           clutchAssist={progress.carConfig.clutchAssist}
           gamepadConnected={gamepadConnected}
+          tiltEnabled={tilt.tiltEnabled}
+          tiltStatus={tilt.tiltStatus}
+          tiltAngleDeg={tilt.tiltAngleDeg}
           onToggleClutchAssist={() =>
             handleCarConfigChange({
               ...progress.carConfig,
@@ -641,8 +716,29 @@ export default function App() {
           onShiftDown={() => bridgeRef.current?.shiftDown()}
           onToggleBlinker={(m) => bridgeRef.current?.toggleBlinker(m)}
           onTouchPedal={(p, v) => bridgeRef.current?.setTouchPedal(p, v)}
+          onTouchSteer={(dir) => bridgeRef.current?.setTouchSteer(dir)}
+          onToggleTilt={() => {
+            if (tilt.tiltEnabled) {
+              tilt.disableTilt();
+            } else {
+              void tilt.enableTilt();
+            }
+          }}
+          onCalibrateTilt={tilt.calibrateCenter}
           onIgnite={() => bridgeRef.current?.ignite()}
           onToggleHandbrake={() => bridgeRef.current?.toggleHandbrake()}
+          onHorn={() => bridgeRef.current?.honkHorn()}
+        />
+      )}
+
+      {showPreDrive && !showMaps && !showGarage && runOutcome === 'none' && (
+        <PreDriveSetupModal
+          mapId={mapId}
+          weather={weather}
+          config={progress.carConfig}
+          onChangeConfig={handleCarConfigChange}
+          onOpenMaps={() => setShowMaps(true)}
+          onStartDrive={() => setShowPreDrive(false)}
         />
       )}
 
@@ -659,6 +755,9 @@ export default function App() {
           currentMapId={mapId}
           progress={progress}
           onSelectMap={startStage}
+          onChangeSteeringSharpness={(val) =>
+            handleCarConfigChange({ ...progress.carConfig, steeringSensitivity: val })
+          }
           onClose={() => setShowMaps(false)}
         />
       )}

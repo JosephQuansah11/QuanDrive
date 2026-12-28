@@ -416,6 +416,99 @@ class DrivingAudioEngine {
     });
   }
 
+  public playTrafficHorn(
+    volumeNorm: number,
+    pitchScale = 1.0,
+    pattern: 'tap' | 'double' | 'long' = 'tap'
+  ) {
+    if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
+    const vol = Math.max(0.18, Math.min(1.0, volumeNorm));
+    const now = this.ctx.currentTime;
+    const blasts: Array<{ offset: number; dur: number }> =
+      pattern === 'double'
+        ? [
+            { offset: 0, dur: 0.16 },
+            { offset: 0.24, dur: 0.22 },
+          ]
+        : pattern === 'long'
+          ? [{ offset: 0, dur: 0.62 }]
+          : [{ offset: 0, dur: 0.26 }];
+
+    const f1 = 395 * pitchScale;
+    const f2 = 498 * pitchScale;
+
+    blasts.forEach(({ offset, dur }) => {
+      if (!this.ctx || !this.masterGain) return;
+      const tStart = now + offset;
+      const tEnd = tStart + dur;
+
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(980 * pitchScale, tStart);
+      filter.Q.value = 1.15;
+
+      const env = this.ctx.createGain();
+      env.gain.setValueAtTime(0.0001, tStart);
+      env.gain.linearRampToValueAtTime(0.32 * vol, tStart + 0.018);
+      env.gain.setValueAtTime(0.28 * vol, Math.max(tStart + 0.02, tEnd - 0.04));
+      env.gain.exponentialRampToValueAtTime(0.0001, tEnd);
+
+      const oscA = this.ctx.createOscillator();
+      oscA.type = 'sawtooth';
+      oscA.frequency.setValueAtTime(f1, tStart);
+
+      const oscB = this.ctx.createOscillator();
+      oscB.type = 'sawtooth';
+      oscB.frequency.setValueAtTime(f2, tStart);
+
+      oscA.connect(filter);
+      oscB.connect(filter);
+      filter.connect(env);
+      env.connect(this.masterGain);
+
+      oscA.start(tStart);
+      oscB.start(tStart);
+      oscA.stop(tEnd + 0.02);
+      oscB.stop(tEnd + 0.02);
+    });
+  }
+
+  public playPlayerHorn() {
+    if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const dur = 0.34;
+    const tEnd = now + dur;
+
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(1060, now);
+    filter.Q.value = 1.05;
+
+    const env = this.ctx.createGain();
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.linearRampToValueAtTime(0.36, now + 0.015);
+    env.gain.setValueAtTime(0.32, tEnd - 0.045);
+    env.gain.exponentialRampToValueAtTime(0.0001, tEnd);
+
+    const oscA = this.ctx.createOscillator();
+    oscA.type = 'sawtooth';
+    oscA.frequency.setValueAtTime(415, now);
+
+    const oscB = this.ctx.createOscillator();
+    oscB.type = 'sawtooth';
+    oscB.frequency.setValueAtTime(523, now);
+
+    oscA.connect(filter);
+    oscB.connect(filter);
+    filter.connect(env);
+    env.connect(this.masterGain);
+
+    oscA.start(now);
+    oscB.start(now);
+    oscA.stop(tEnd + 0.02);
+    oscB.stop(tEnd + 0.02);
+  }
+
   public dispose() {
     if (this.ctx) {
       void this.ctx.close();

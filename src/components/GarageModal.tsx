@@ -273,15 +273,15 @@ export const GarageModal: React.FC<GarageModalProps> = ({
 
           <div>
             <div className="mb-1 flex justify-between text-xs">
-              <span className="text-zinc-400">Steering Sensitivity</span>
+              <span className="text-zinc-400">Steering Sharpness</span>
               <span className="font-mono-num text-zinc-200">
                 {Math.round(config.steeringSensitivity * 100)}%
               </span>
             </div>
             <input
               type="range"
-              min={0.6}
-              max={1.4}
+              min={0.45}
+              max={1.65}
               step={0.05}
               value={config.steeringSensitivity}
               onChange={(e) => update('steeringSensitivity', parseFloat(e.target.value))}

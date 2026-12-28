@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   Bus,
   Camera,
   CheckCircle2,
@@ -10,6 +11,8 @@ import {
   CloudSnow,
   Coffee,
   Compass,
+  CornerUpLeft,
+  CornerUpRight,
   Eye,
   FlipHorizontal2,
   Fuel,
@@ -55,6 +58,8 @@ interface CockpitHUDProps {
     name: string;
     signal: 'green' | 'amber' | 'red';
     distMeters: number;
+    turnDirection?: 'straight' | 'left' | 'right';
+    turnLabel?: string;
   } | null;
   diversionPrompt: {
     name: string;
@@ -79,6 +84,7 @@ interface CockpitHUDProps {
   onToggleWipers: () => void;
   onToggleMute: () => void;
   onSelectPracticeStep: (idx: number) => void;
+  onChooseJunctionDirection?: (dir: 'left' | 'straight' | 'right') => void;
 }
 
 function formatTimer(sec: number): string {
@@ -116,6 +122,7 @@ export const CockpitHUD: React.FC<CockpitHUDProps> = ({
   onToggleWipers,
   onToggleMute,
   onSelectPracticeStep,
+  onChooseJunctionDirection,
 }) => {
   const [mirrorLayout, setMirrorLayout] = useState<MirrorLayout>(() =>
     computeMirrorLayout(window.innerWidth, window.innerHeight)
@@ -357,7 +364,7 @@ export const CockpitHUD: React.FC<CockpitHUDProps> = ({
 
           {upcomingIntersection && (
             <div
-              className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
+              className={`flex flex-col gap-1 rounded-lg border px-2.5 py-1.5 text-xs ${
                 upcomingIntersection.signal === 'red'
                   ? 'border-red-500/60 bg-red-950/75 text-red-100'
                   : upcomingIntersection.signal === 'amber'
@@ -365,27 +372,85 @@ export const CockpitHUD: React.FC<CockpitHUDProps> = ({
                     : 'border-emerald-500/45 bg-emerald-950/60 text-emerald-100'
               }`}
             >
-              <div className="flex items-center gap-2 min-w-0">
-                <span
-                  className={`h-3 w-3 shrink-0 rounded-full border border-white/40 ${
-                    upcomingIntersection.signal === 'red'
-                      ? 'bg-red-500'
-                      : upcomingIntersection.signal === 'amber'
-                        ? 'bg-amber-400'
-                        : 'bg-emerald-400'
-                  }`}
-                />
-                <span className="truncate font-medium">
-                  {upcomingIntersection.name} · {upcomingIntersection.distMeters}m
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className={`h-3 w-3 shrink-0 rounded-full border border-white/40 ${
+                      upcomingIntersection.signal === 'red'
+                        ? 'bg-red-500'
+                        : upcomingIntersection.signal === 'amber'
+                          ? 'bg-amber-400'
+                          : 'bg-emerald-400'
+                    }`}
+                  />
+                  <span className="truncate font-medium">
+                    {upcomingIntersection.name} · {upcomingIntersection.distMeters}m
+                  </span>
+                </div>
+                <span className="shrink-0 font-bold uppercase text-[10px]">
+                  {upcomingIntersection.signal === 'red'
+                    ? 'RED · STOP'
+                    : upcomingIntersection.signal === 'amber'
+                      ? 'AMBER'
+                      : 'GREEN'}
                 </span>
               </div>
-              <span className="shrink-0 font-bold uppercase text-[10px]">
-                {upcomingIntersection.signal === 'red'
-                  ? 'RED · STOP'
-                  : upcomingIntersection.signal === 'amber'
-                    ? 'AMBER'
-                    : 'GREEN'}
-              </span>
+              {upcomingIntersection.turnDirection &&
+                upcomingIntersection.turnDirection !== 'straight' && (
+                  <div className="flex items-center justify-between gap-2 rounded bg-amber-500/20 border border-amber-400/50 px-2 py-1 text-[11px] font-bold text-amber-200">
+                    <span className="flex items-center gap-1.5">
+                      {upcomingIntersection.turnDirection === 'left' ? (
+                        <CornerUpLeft className="h-3.5 w-3.5 text-amber-300" />
+                      ) : (
+                        <CornerUpRight className="h-3.5 w-3.5 text-amber-300" />
+                      )}
+                      {upcomingIntersection.turnDirection === 'left'
+                        ? 'SUGGESTED: LEFT'
+                        : 'SUGGESTED: RIGHT'}
+                      {upcomingIntersection.turnLabel
+                        ? ` · ${upcomingIntersection.turnLabel}`
+                        : ''}
+                    </span>
+                    <span className="font-mono-num text-[10px] text-amber-100">
+                      [{upcomingIntersection.turnDirection === 'left' ? 'Z' : 'X'}]
+                    </span>
+                  </div>
+                )}
+              <div className="grid grid-cols-3 gap-1 pt-0.5">
+                {(['left', 'straight', 'right'] as const).map((dir) => {
+                  const isActive =
+                    dir === 'left'
+                      ? telemetry.blinker === 'left'
+                      : dir === 'right'
+                        ? telemetry.blinker === 'right'
+                        : telemetry.blinker === 'off';
+                  const isSuggested =
+                    (upcomingIntersection.turnDirection ?? 'straight') === dir;
+                  return (
+                    <button
+                      key={dir}
+                      type="button"
+                      onClick={() => onChooseJunctionDirection?.(dir)}
+                      className={`flex items-center justify-center gap-1 rounded-md border px-1.5 py-1 text-[10px] font-bold transition-colors ${
+                        isActive
+                          ? 'border-sky-300 bg-sky-500/35 text-white'
+                          : isSuggested
+                            ? 'border-amber-400/60 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30'
+                            : 'border-white/20 bg-zinc-950/60 text-zinc-200 hover:bg-zinc-900/90'
+                      }`}
+                    >
+                      {dir === 'left' ? (
+                        <ArrowLeft className="h-3 w-3 shrink-0" />
+                      ) : dir === 'straight' ? (
+                        <ArrowUp className="h-3 w-3 shrink-0" />
+                      ) : (
+                        <ArrowRight className="h-3 w-3 shrink-0" />
+                      )}
+                      <span className="capitalize">{dir}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
 
@@ -410,14 +475,49 @@ export const CockpitHUD: React.FC<CockpitHUDProps> = ({
             )}
 
           {diversionPrompt && (
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-sky-500/50 bg-sky-950/70 px-2.5 py-1.5 text-xs text-sky-100">
+            <div className="flex flex-col gap-1.5 rounded-lg border border-sky-500/50 bg-sky-950/70 px-2.5 py-1.5 text-xs text-sky-100">
               <div className="flex items-center gap-1.5 min-w-0">
                 <GitFork className="h-3.5 w-3.5 shrink-0 text-sky-300" />
                 <span className="truncate font-semibold">{diversionPrompt.name}</span>
               </div>
-              <span className="shrink-0 text-[10px] font-medium text-sky-200 whitespace-nowrap">
-                ← {diversionPrompt.leftLabel} | {diversionPrompt.rightLabel} →
-              </span>
+              <div className="grid grid-cols-3 gap-1">
+                <button
+                  type="button"
+                  onClick={() => onChooseJunctionDirection?.('left')}
+                  className={`flex items-center justify-center gap-0.5 rounded border px-1 py-0.5 text-[10px] font-semibold transition-colors ${
+                    telemetry.blinker === 'left'
+                      ? 'border-sky-300 bg-sky-500/35 text-white'
+                      : 'border-sky-400/40 bg-sky-950/80 text-sky-100 hover:bg-sky-900'
+                  }`}
+                >
+                  <ArrowLeft className="h-2.5 w-2.5 shrink-0" />
+                  <span className="truncate">{diversionPrompt.leftLabel}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChooseJunctionDirection?.('straight')}
+                  className={`flex items-center justify-center gap-0.5 rounded border px-1 py-0.5 text-[10px] font-semibold transition-colors ${
+                    telemetry.blinker === 'off'
+                      ? 'border-sky-300 bg-sky-500/35 text-white'
+                      : 'border-sky-400/40 bg-sky-950/80 text-sky-100 hover:bg-sky-900'
+                  }`}
+                >
+                  <ArrowUp className="h-2.5 w-2.5 shrink-0" />
+                  <span>Straight</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChooseJunctionDirection?.('right')}
+                  className={`flex items-center justify-center gap-0.5 rounded border px-1 py-0.5 text-[10px] font-semibold transition-colors ${
+                    telemetry.blinker === 'right'
+                      ? 'border-sky-300 bg-sky-500/35 text-white'
+                      : 'border-sky-400/40 bg-sky-950/80 text-sky-100 hover:bg-sky-900'
+                  }`}
+                >
+                  <span className="truncate">{diversionPrompt.rightLabel}</span>
+                  <ArrowRight className="h-2.5 w-2.5 shrink-0" />
+                </button>
+              </div>
             </div>
           )}
 

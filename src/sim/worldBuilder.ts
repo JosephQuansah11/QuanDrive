@@ -17,8 +17,10 @@ import {
   createGroundTexture,
   createParkingLotTexture,
   createPavementMarkTexture,
+  createRoadArrowTexture,
   createRoadSignTexture,
   createRoadTexture,
+  createTurnSignTexture,
   createWeatherParticleTexture,
 } from './textures';
 import {
@@ -63,6 +65,12 @@ export interface TrafficAgent {
   heading: number;
   overtakenByPlayer: boolean;
   wasAheadOfPlayer: boolean;
+  variant: 'sedan' | 'suv' | 'van' | 'bus';
+  hornPitch: number;
+  hornCooldown: number;
+  obstructTimer: number;
+  overtakeOffset: number;
+  isOvertaking: boolean;
 }
 
 export interface GateMarker {
@@ -86,6 +94,8 @@ export interface ClosestSurfaceResult {
     name: string;
     signal: 'green' | 'amber' | 'red';
     distMeters: number;
+    turnDirection?: 'straight' | 'left' | 'right';
+    turnLabel?: string;
   } | null;
   diversionPrompt: {
     name: string;
@@ -149,8 +159,15 @@ export interface WorldContext {
       speedKmh: number;
       marksDeducted: number;
     } | null;
+    hornEvent: {
+      volume: number;
+      pitch: number;
+      pattern: 'tap' | 'double' | 'long';
+      message: string;
+    } | null;
   };
   resetActors: () => void;
+  triggerPlayerHorn: (playerX: number, playerZ: number, playerHeading: number) => number;
   dispose: () => void;
 }
 
@@ -175,9 +192,9 @@ export function buildWorld(
   const disposables: { dispose: () => void }[] = [];
   const worldColliders: WorldCollider[] = [];
 
-  // Build closed CatmullRomCurve3
+  // Build closed CatmullRomCurve3 with low tension so straights stay crisp and 90° turns are sharp
   const controlPts = mapDef.waypoints.map(([x, y, z]) => new THREE.Vector3(x, y, z));
-  const curve = new THREE.CatmullRomCurve3(controlPts, mapDef.isCircuit, 'catmullrom', 0.45);
+  const curve = new THREE.CatmullRomCurve3(controlPts, mapDef.isCircuit, 'catmullrom', 0.26);
   const totalLength = curve.getLength();
 
   const samples: TrackSample[] = [];
@@ -362,191 +379,8 @@ export function buildWorld(
   });
   disposables.push(poleGeo, poleMat, bulbGeo, streetLampMat, reflectorGeo, reflectorMat);
 
-  const lampPoles = new THREE.InstancedMesh(poleGeo, poleMat, lampCount);
-  const lampBulbs = new THREE.InstancedMesh(bulbGeo, streetLampMat, lampCount);
-  const reflectors = new THREE.InstancedMesh(reflectorGeo, reflectorMat, postCount * 2);
-  let rIdx = 0;
-
-  for (let i = 0; i < lampCount; i++) {
-    const sample = samples[Math.floor((i / lampCount) * SAMPLE_COUNT)];
-    const side = i % 2 === 0 ? 1 : -1;
-    const basePos = sample.point
-      .clone()
-      .addScaledVector(sample.right, side * (halfW + 1.8));
-    dummy.position.set(basePos.x, basePos.y + 3.1, basePos.z);
-    dummy.rotation.set(0, Math.atan2(sample.tangent.x, sample.tangent.z), 0);
-    dummy.scale.set(1, 1, 1);
-    dummy.updateMatrix();
-    lampPoles.setMatrixAt(i, dummy.matrix);
-    worldColliders.push({
-      x: basePos.x,
-      z: basePos.z,
-      radius: 0.35,
-      label: 'Streetlight Pole',
-      surface: 'metal',
-    });
-
-    const bulbPos = sample.point
-      .clone()
-      .addScaledVector(sample.right, side * (halfW + 0.9));
-    dummy.position.set(bulbPos.x, bulbPos.y + 6.2, bulbPos.z);
-    dummy.updateMatrix();
-    lampBulbs.setMatrixAt(i, dummy.matrix);
-  }
-  for (let i = 0; i < postCount; i++) {
-    const sample = samples[Math.floor((i / postCount) * SAMPLE_COUNT)];
-    [-1, 1].forEach((side) => {
-      const pos = sample.point
-        .clone()
-        .addScaledVector(sample.right, side * (halfW + 1.15));
-      dummy.position.set(pos.x, pos.y + 0.65, pos.z);
-      dummy.rotation.set(0, Math.atan2(sample.tangent.x, sample.tangent.z), 0);
-      dummy.scale.set(1, 1, 1);
-      dummy.updateMatrix();
-      reflectors.setMatrixAt(rIdx++, dummy.matrix);
-    });
-  }
-  lampPoles.instanceMatrix.needsUpdate = true;
-  lampBulbs.instanceMatrix.needsUpdate = true;
-  reflectors.instanceMatrix.needsUpdate = true;
-  lampPoles.computeBoundingSphere();
-  lampBulbs.computeBoundingSphere();
-  reflectors.computeBoundingSphere();
-  groundGroup.add(lampPoles, lampBulbs, reflectors);
-
-  // Environment Scenery: City Buildings inside City Zones + Trees/Rocks outside
-  const citySamples = samples.filter((_, idx) => {
-    const z = getZoneAtS(mapDef.zones, idx / SAMPLE_COUNT);
-    return mapDef.id === 'medium' || (z !== null && (z.kind === 'city_25' || z.kind === 'city_50'));
-  });
-  const scenicSamples = samples.filter((_, idx) => {
-    const z = getZoneAtS(mapDef.zones, idx / SAMPLE_COUNT);
-    return mapDef.id !== 'medium' && (!z || z.kind === 'highway');
-  });
-
-  if (citySamples.length > 0) {
-    const step = Math.max(1, Math.floor(citySamples.length / 46));
-    const chosen: TrackSample[] = [];
-    for (let i = 0; i < citySamples.length && chosen.length < 72; i += step) {
-      chosen.push(citySamples[i]);
-    }
-    const bldgCount = chosen.length * 2;
-    const bldgGeo = new THREE.BoxGeometry(1, 1, 1);
-    const bldgMat = new THREE.MeshStandardMaterial({
-      color: mapDef.id === 'medium' ? 0x334155 : 0x475569,
-      roughness: 0.55,
-      metalness: 0.35,
-    });
-    disposables.push(bldgGeo, bldgMat);
-    const bldgMesh = new THREE.InstancedMesh(bldgGeo, bldgMat, bldgCount);
-    const bldgColor = new THREE.Color();
-
-    let bIdx = 0;
-    chosen.forEach((sample, i) => {
-      [-1, 1].forEach((side, sIdx) => {
-        const dist = halfW + 13 + ((i * 5 + sIdx * 7) % 14);
-        const pos = sample.point.clone().addScaledVector(sample.right, side * dist);
-        const h = 11 + ((i * 11 + sIdx * 9) % 24);
-        const w = 9 + ((i * 5 + sIdx * 3) % 8);
-        const d = 10 + ((i * 3) % 7);
-        dummy.position.set(pos.x, pos.y + h / 2 - 0.5, pos.z);
-        dummy.rotation.set(0, Math.atan2(-sample.tangent.x, -sample.tangent.z), 0);
-        dummy.scale.set(w, h, d);
-        dummy.updateMatrix();
-        bldgMesh.setMatrixAt(bIdx, dummy.matrix);
-        bldgColor.setHSL(0.58 + ((i + sIdx) % 3) * 0.04, 0.14, 0.24 + ((i + sIdx) % 4) * 0.06);
-        bldgMesh.setColorAt(bIdx, bldgColor);
-        bIdx++;
-      });
-    });
-    bldgMesh.instanceMatrix.needsUpdate = true;
-    if (bldgMesh.instanceColor) bldgMesh.instanceColor.needsUpdate = true;
-    bldgMesh.computeBoundingSphere();
-    groundGroup.add(bldgMesh);
-  }
-
-  if (scenicSamples.length > 0) {
-    // Composite Pine / Cypress Trees (Trunks + Foliage Cones) along highway & country stretches
-    const treeCount = Math.min(150, scenicSamples.length);
-    const trunkGeo = new THREE.CylinderGeometry(0.28, 0.42, 3.2, 8);
-    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c4033, roughness: 0.92 });
-    const canopyGeo = new THREE.ConeGeometry(2.4, 6.8, 9);
-    const canopyMat = new THREE.MeshStandardMaterial({
-      color: mapDef.id === 'hard' ? 0x1e3a2f : 0x15803d,
-      roughness: 0.85,
-    });
-    disposables.push(trunkGeo, trunkMat, canopyGeo, canopyMat);
-
-    const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treeCount);
-    const canopies = new THREE.InstancedMesh(canopyGeo, canopyMat, treeCount);
-    const tint = new THREE.Color();
-
-    for (let i = 0; i < treeCount; i++) {
-      const sample =
-        scenicSamples[Math.floor((i / treeCount) * scenicSamples.length) % scenicSamples.length];
-      const side = i % 2 === 0 ? 1 : -1;
-      const offset = halfW + 7.5 + ((i * 23) % 32);
-      const pos = sample.point.clone().addScaledVector(sample.right, side * offset);
-      const sc = 0.82 + ((i * 13) % 45) / 100;
-
-      dummy.position.set(pos.x, pos.y + 1.4 * sc, pos.z);
-      dummy.rotation.set(0, i * 0.7, 0);
-      dummy.scale.set(sc, sc, sc);
-      dummy.updateMatrix();
-      trunks.setMatrixAt(i, dummy.matrix);
-      worldColliders.push({
-        x: pos.x,
-        z: pos.z,
-        radius: 0.65 * sc,
-        label: 'Pine Tree',
-        surface: 'hard',
-      });
-
-      dummy.position.set(pos.x, pos.y + 5.2 * sc, pos.z);
-      dummy.updateMatrix();
-      canopies.setMatrixAt(i, dummy.matrix);
-
-      if (mapDef.id === 'hard') {
-        tint.setHSL(0.42, 0.28, 0.22 + (i % 5) * 0.05);
-      } else {
-        tint.setHSL(0.32, 0.55, 0.26 + (i % 5) * 0.04);
-      }
-      canopies.setColorAt(i, tint);
-    }
-    trunks.instanceMatrix.needsUpdate = true;
-    canopies.instanceMatrix.needsUpdate = true;
-    if (canopies.instanceColor) canopies.instanceColor.needsUpdate = true;
-    trunks.computeBoundingSphere();
-    canopies.computeBoundingSphere();
-    groundGroup.add(trunks, canopies);
-
-    // Scenic Rocks / Boulders
-    const rockCount = Math.min(48, scenicSamples.length);
-    const rockGeo = new THREE.DodecahedronGeometry(2.6, 0);
-    const rockMat = new THREE.MeshStandardMaterial({
-      color: mapDef.id === 'hard' ? 0x64748b : 0x78716c,
-      roughness: 0.9,
-    });
-    disposables.push(rockGeo, rockMat);
-    const rocks = new THREE.InstancedMesh(rockGeo, rockMat, rockCount);
-    for (let i = 0; i < rockCount; i++) {
-      const sample =
-        scenicSamples[Math.floor(((i + 0.5) / rockCount) * scenicSamples.length) % scenicSamples.length];
-      const side = i % 2 === 0 ? -1 : 1;
-      const pos = sample.point
-        .clone()
-        .addScaledVector(sample.right, side * (halfW + 14 + (i % 4) * 8));
-      const sy = 1.0 + (i % 4) * 0.7;
-      dummy.position.set(pos.x, pos.y + sy * 0.8, pos.z);
-      dummy.rotation.set(i * 0.3, i * 0.9, 0);
-      dummy.scale.set(1.2 + (i % 3) * 0.5, sy, 1.4);
-      dummy.updateMatrix();
-      rocks.setMatrixAt(i, dummy.matrix);
-    }
-    rocks.instanceMatrix.needsUpdate = true;
-    rocks.computeBoundingSphere();
-    groundGroup.add(rocks);
-  }
+  // (Streetlights, buildings, trees & rocks are placed after branches, intersections & facilities
+  // so every instance can be validated clear of all roadways, crossroads, forks & bays.)
 
   // 3D Road Sign Boards (City Limits, 25 km/h Zones, Highway Speed Zones & Overhead Gantries)
   const signMetalMat = new THREE.MeshStandardMaterial({
@@ -913,6 +747,7 @@ export function buildWorld(
       xOff: number;
       dir: 1 | -1;
       phase: number;
+      yieldTimer: number;
       anchor: TrackSample;
       crash: {
         hitState: 'none' | AccidentOutcome;
@@ -1159,6 +994,7 @@ export function buildWorld(
         xOff: -3.5 + p * 3.2,
         dir: p % 2 === 0 ? 1 : -1,
         phase: p * 1.3,
+        yieldTimer: 0,
         anchor: midSmp,
         crash: {
           hitState: 'none',
@@ -1223,6 +1059,8 @@ export function buildWorld(
     s: number;
     sample: TrackSample;
     hasLights: boolean;
+    turnDirection?: 'straight' | 'left' | 'right';
+    turnLabel?: string;
     cycleTimer: number;
     phase: TrafficSignalPhase;
     mainRedMat: THREE.MeshStandardMaterial;
@@ -1240,6 +1078,7 @@ export function buildWorld(
       zOff: number;
       dir: 1 | -1;
       phase: number;
+      yieldTimer: number;
       crash: {
         hitState: 'none' | AccidentOutcome;
         hitAge: number;
@@ -1365,6 +1204,7 @@ export function buildWorld(
           zOff: p === 0 ? 7.4 : -7.4,
           dir: p === 0 ? 1 : -1,
           phase: p * 1.9,
+          yieldTimer: 0,
           crash: {
             hitState: 'none',
             hitAge: 0,
@@ -1384,6 +1224,8 @@ export function buildWorld(
       s: inter.s,
       sample: smp,
       hasLights: inter.hasTrafficLights,
+      turnDirection: inter.turnDirection,
+      turnLabel: inter.turnLabel,
       cycleTimer: (idx * 5.2) % 19,
       phase: 'main_green',
       mainRedMat,
@@ -1391,6 +1233,164 @@ export function buildWorld(
       mainGreenMat,
       crossCars,
       crossPeds,
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // PAINTED DIRECTIONAL ROAD ARROWS & ROADSIDE TURN SIGNBOARDS
+  // ---------------------------------------------------------------------------
+  const straightArrowTex = createRoadArrowTexture('straight', maxAnisotropy);
+  const leftArrowTex = createRoadArrowTexture('left', maxAnisotropy);
+  const rightArrowTex = createRoadArrowTexture('right', maxAnisotropy);
+
+  const straightArrowMat = new THREE.MeshBasicMaterial({
+    map: straightArrowTex,
+    transparent: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
+  });
+  const leftArrowMat = new THREE.MeshBasicMaterial({
+    map: leftArrowTex,
+    transparent: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
+  });
+  const rightArrowMat = new THREE.MeshBasicMaterial({
+    map: rightArrowTex,
+    transparent: true,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
+  });
+
+  const laneArrowGeo = new THREE.PlaneGeometry(3.2, 6.2);
+  laneArrowGeo.rotateX(-Math.PI / 2);
+  const turnArrowGeo = new THREE.PlaneGeometry(4.2, 7.6);
+  turnArrowGeo.rotateX(-Math.PI / 2);
+  const turnSignBoardGeo = new THREE.BoxGeometry(3.6, 1.8, 0.14);
+  disposables.push(
+    straightArrowTex,
+    leftArrowTex,
+    rightArrowTex,
+    straightArrowMat,
+    leftArrowMat,
+    rightArrowMat,
+    laneArrowGeo,
+    turnArrowGeo,
+    turnSignBoardGeo
+  );
+
+  const laneCenterOffset = roadWidth * 0.22;
+
+  // Regular straight guidance arrows along the player's lane (~every 46m),
+  // skipping approach windows right before turning intersections so arrows never conflict.
+  const arrowSpacingM = 46;
+  const arrowCount = Math.max(12, Math.floor(totalLength / arrowSpacingM));
+  for (let i = 0; i < arrowCount; i++) {
+    const sPos = (i + 0.35) / arrowCount;
+    let skipNearTurn = false;
+    for (let k = 0; k < intersectionRuntimes.length; k++) {
+      const inter = intersectionRuntimes[k];
+      if (!inter.turnDirection || inter.turnDirection === 'straight') continue;
+      const distBefore = ((inter.s - sPos + 1) % 1) * totalLength;
+      if (distBefore >= 0 && distBefore < 46) {
+        skipNearTurn = true;
+        break;
+      }
+      const distAfter = ((sPos - inter.s + 1) % 1) * totalLength;
+      if (distAfter >= 0 && distAfter < 10) {
+        skipNearTurn = true;
+        break;
+      }
+    }
+    if (skipNearTurn) continue;
+
+    const smp = samples[Math.floor(sPos * SAMPLE_COUNT) % SAMPLE_COUNT];
+    const arrowMesh = new THREE.Mesh(laneArrowGeo, straightArrowMat);
+    arrowMesh.position
+      .copy(smp.point)
+      .addScaledVector(smp.right, laneCenterOffset);
+    arrowMesh.position.y += 0.045;
+    arrowMesh.rotation.y = Math.atan2(-smp.tangent.x, -smp.tangent.z);
+    groundGroup.add(arrowMesh);
+  }
+
+  // Curved yellow Turn-Left / Turn-Right approach arrows + exit arrow + Turn Signboard
+  intersectionRuntimes.forEach((inter) => {
+    if (!inter.turnDirection || inter.turnDirection === 'straight') return;
+    const isLeft = inter.turnDirection === 'left';
+    const turnMat = isLeft ? leftArrowMat : rightArrowMat;
+
+    [42, 26, 12].forEach((metersBefore) => {
+      const sBefore = (inter.s - metersBefore / totalLength + 1) % 1;
+      const smp = samples[Math.floor(sBefore * SAMPLE_COUNT) % SAMPLE_COUNT];
+      const arrowMesh = new THREE.Mesh(turnArrowGeo, turnMat);
+      arrowMesh.position
+        .copy(smp.point)
+        .addScaledVector(smp.right, laneCenterOffset);
+      arrowMesh.position.y += 0.05;
+      arrowMesh.rotation.y = Math.atan2(-smp.tangent.x, -smp.tangent.z);
+      groundGroup.add(arrowMesh);
+    });
+
+    // Exit straight arrow just past the junction pointing into the new road leg
+    const sAfter = (inter.s + 18 / totalLength) % 1;
+    const smpAfter = samples[Math.floor(sAfter * SAMPLE_COUNT) % SAMPLE_COUNT];
+    const exitArrow = new THREE.Mesh(laneArrowGeo, straightArrowMat);
+    exitArrow.position
+      .copy(smpAfter.point)
+      .addScaledVector(smpAfter.right, laneCenterOffset);
+    exitArrow.position.y += 0.05;
+    exitArrow.rotation.y = Math.atan2(-smpAfter.tangent.x, -smpAfter.tangent.z);
+    groundGroup.add(exitArrow);
+
+    // High-visibility roadside Turn Direction Sign Board ~28m before corner
+    const sSign = (inter.s - 28 / totalLength + 1) % 1;
+    const smpSign = samples[Math.floor(sSign * SAMPLE_COUNT) % SAMPLE_COUNT];
+    const turnTex = createTurnSignTexture(
+      inter.turnDirection,
+      inter.turnLabel || inter.name,
+      maxAnisotropy
+    );
+    const turnFrontMat = new THREE.MeshStandardMaterial({
+      map: turnTex,
+      roughness: 0.3,
+      emissive: 0xffffff,
+      emissiveMap: turnTex,
+      emissiveIntensity: 0.3,
+    });
+    disposables.push(turnTex, turnFrontMat);
+
+    const signGrp = new THREE.Group();
+    signGrp.position.copy(smpSign.point);
+    signGrp.rotation.y = Math.atan2(-smpSign.tangent.x, -smpSign.tangent.z);
+    const sx = halfW + 2.3;
+    const post = new THREE.Mesh(signPostGeo, signMetalMat);
+    post.position.set(sx, 1.9, 0);
+    const board = new THREE.Mesh(turnSignBoardGeo, [
+      signMetalMat,
+      signMetalMat,
+      signMetalMat,
+      signMetalMat,
+      turnFrontMat,
+      signMetalMat,
+    ]);
+    board.position.set(sx, 3.6, 0.1);
+    signGrp.add(post, board);
+    groundGroup.add(signGrp);
+
+    const signWp = smpSign.point.clone().addScaledVector(smpSign.right, sx);
+    worldColliders.push({
+      x: signWp.x,
+      z: signWp.z,
+      radius: 0.35,
+      label: 'Turn Direction Sign',
+      surface: 'metal',
     });
   });
 
@@ -1720,9 +1720,319 @@ export function buildWorld(
   });
 
   // ---------------------------------------------------------------------------
+  // ROAD-CLEARANCE SCENERY PLACEMENT (Streetlights, Buildings, Trees & Rocks)
+  // Validated against main road loop, 90° bends, crossroads, branches & bays.
+  // ---------------------------------------------------------------------------
+  const isClearOfCrossAndBranches = (x: number, z: number, extraMargin: number): boolean => {
+    for (let iIdx = 0; iIdx < intersectionRuntimes.length; iIdx++) {
+      const inter = intersectionRuntimes[iIdx];
+      const sp = inter.sample.point;
+      const dx = x - sp.x;
+      const dz = z - sp.z;
+      const alongRight = dx * inter.sample.right.x + dz * inter.sample.right.z;
+      const alongTan = dx * inter.sample.tangent.x + dz * inter.sample.tangent.z;
+      if (
+        Math.abs(alongRight) < 46 + extraMargin &&
+        Math.abs(alongTan) < 6.8 + extraMargin
+      ) {
+        return false;
+      }
+    }
+
+    for (let bIdx = 0; bIdx < branchRuntimes.length; bIdx++) {
+      const br = branchRuntimes[bIdx];
+      const brR = br.width * 0.5 + extraMargin;
+      const brRSq = brR * brR;
+      for (let k = 0; k < br.samples.length; k++) {
+        const bp = br.samples[k].point;
+        const dx = x - bp.x;
+        const dz = z - bp.z;
+        if (dx * dx + dz * dz < brRSq) return false;
+      }
+    }
+
+    for (let fIdx = 0; fIdx < facilityRuntimes.length; fIdx++) {
+      const fac = facilityRuntimes[fIdx];
+      const fp = fac.sample.point;
+      const dx = x - fp.x;
+      const dz = z - fp.z;
+      const alongTan = dx * fac.sample.tangent.x + dz * fac.sample.tangent.z;
+      const alongSide = (dx * fac.sample.right.x + dz * fac.sample.right.z) * fac.sideSign;
+      if (
+        Math.abs(alongTan) < fac.lengthAlong * 0.5 + extraMargin + 1.5 &&
+        alongSide > halfW - 1.5 &&
+        alongSide < halfW + fac.depthOut + extraMargin + 1.5
+      ) {
+        return false;
+      }
+    }
+
+    return true;
+  };
+
+  const isClearOfAllRoads = (x: number, z: number, extraMargin: number): boolean => {
+    const mainR = halfW + extraMargin;
+    const mainRSq = mainR * mainR;
+    for (let sIdx = 0; sIdx < SAMPLE_COUNT; sIdx++) {
+      const p = samples[sIdx].point;
+      const dx = x - p.x;
+      const dz = z - p.z;
+      if (dx * dx + dz * dz < mainRSq) return false;
+    }
+    return isClearOfCrossAndBranches(x, z, extraMargin);
+  };
+
+  // Roadside Streetlights & Reflectors (skip any spot overlapping crossroads/branches/facilities)
+  const validLamps: { basePos: THREE.Vector3; bulbPos: THREE.Vector3; rotY: number }[] = [];
+  for (let i = 0; i < lampCount; i++) {
+    const sample = samples[Math.floor((i / lampCount) * SAMPLE_COUNT)];
+    const side = i % 2 === 0 ? 1 : -1;
+    const basePos = sample.point.clone().addScaledVector(sample.right, side * (halfW + 1.8));
+    if (!isClearOfCrossAndBranches(basePos.x, basePos.z, 1.8)) continue;
+    const bulbPos = sample.point.clone().addScaledVector(sample.right, side * (halfW + 0.9));
+    validLamps.push({
+      basePos,
+      bulbPos,
+      rotY: Math.atan2(sample.tangent.x, sample.tangent.z),
+    });
+  }
+  if (validLamps.length > 0) {
+    const lampPoles = new THREE.InstancedMesh(poleGeo, poleMat, validLamps.length);
+    const lampBulbs = new THREE.InstancedMesh(bulbGeo, streetLampMat, validLamps.length);
+    validLamps.forEach((lp, i) => {
+      dummy.position.set(lp.basePos.x, lp.basePos.y + 3.1, lp.basePos.z);
+      dummy.rotation.set(0, lp.rotY, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      lampPoles.setMatrixAt(i, dummy.matrix);
+      worldColliders.push({
+        x: lp.basePos.x,
+        z: lp.basePos.z,
+        radius: 0.35,
+        label: 'Streetlight Pole',
+        surface: 'metal',
+      });
+      dummy.position.set(lp.bulbPos.x, lp.bulbPos.y + 6.2, lp.bulbPos.z);
+      dummy.updateMatrix();
+      lampBulbs.setMatrixAt(i, dummy.matrix);
+    });
+    lampPoles.instanceMatrix.needsUpdate = true;
+    lampBulbs.instanceMatrix.needsUpdate = true;
+    lampPoles.computeBoundingSphere();
+    lampBulbs.computeBoundingSphere();
+    groundGroup.add(lampPoles, lampBulbs);
+  }
+
+  const validReflectors: { pos: THREE.Vector3; rotY: number }[] = [];
+  for (let i = 0; i < postCount; i++) {
+    const sample = samples[Math.floor((i / postCount) * SAMPLE_COUNT)];
+    [-1, 1].forEach((side) => {
+      const pos = sample.point.clone().addScaledVector(sample.right, side * (halfW + 1.15));
+      if (!isClearOfCrossAndBranches(pos.x, pos.z, 1.2)) return;
+      validReflectors.push({ pos, rotY: Math.atan2(sample.tangent.x, sample.tangent.z) });
+    });
+  }
+  if (validReflectors.length > 0) {
+    const reflectors = new THREE.InstancedMesh(reflectorGeo, reflectorMat, validReflectors.length);
+    validReflectors.forEach((rf, idx) => {
+      dummy.position.set(rf.pos.x, rf.pos.y + 0.65, rf.pos.z);
+      dummy.rotation.set(0, rf.rotY, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      reflectors.setMatrixAt(idx, dummy.matrix);
+    });
+    reflectors.instanceMatrix.needsUpdate = true;
+    reflectors.computeBoundingSphere();
+    groundGroup.add(reflectors);
+  }
+
+  // Environment Scenery: City Buildings inside City Zones + Trees/Rocks outside
+  const citySamples = samples.filter((_, idx) => {
+    const z = getZoneAtS(mapDef.zones, idx / SAMPLE_COUNT);
+    return mapDef.id === 'medium' || (z !== null && (z.kind === 'city_25' || z.kind === 'city_50'));
+  });
+  const scenicSamples = samples.filter((_, idx) => {
+    const z = getZoneAtS(mapDef.zones, idx / SAMPLE_COUNT);
+    return mapDef.id !== 'medium' && (!z || z.kind === 'highway');
+  });
+
+  if (citySamples.length > 0) {
+    const step = Math.max(1, Math.floor(citySamples.length / 46));
+    const chosen: TrackSample[] = [];
+    for (let i = 0; i < citySamples.length && chosen.length < 72; i += step) {
+      chosen.push(citySamples[i]);
+    }
+
+    const validBuildings: {
+      pos: THREE.Vector3;
+      rotY: number;
+      w: number;
+      h: number;
+      d: number;
+      hue: number;
+      lum: number;
+    }[] = [];
+
+    chosen.forEach((sample, i) => {
+      [-1, 1].forEach((side, sIdx) => {
+        const dist = halfW + 14 + ((i * 5 + sIdx * 7) % 14);
+        const pos = sample.point.clone().addScaledVector(sample.right, side * dist);
+        const h = 11 + ((i * 11 + sIdx * 9) % 24);
+        const w = 9 + ((i * 5 + sIdx * 3) % 8);
+        const d = 10 + ((i * 3) % 7);
+        const clearance = Math.hypot(w, d) * 0.52 + 2.8;
+        if (!isClearOfAllRoads(pos.x, pos.z, clearance)) return;
+        validBuildings.push({
+          pos,
+          rotY: Math.atan2(-sample.tangent.x, -sample.tangent.z),
+          w,
+          h,
+          d,
+          hue: 0.58 + ((i + sIdx) % 3) * 0.04,
+          lum: 0.24 + ((i + sIdx) % 4) * 0.06,
+        });
+      });
+    });
+
+    if (validBuildings.length > 0) {
+      const bldgGeo = new THREE.BoxGeometry(1, 1, 1);
+      const bldgMat = new THREE.MeshStandardMaterial({
+        color: mapDef.id === 'medium' ? 0x334155 : 0x475569,
+        roughness: 0.55,
+        metalness: 0.35,
+      });
+      disposables.push(bldgGeo, bldgMat);
+      const bldgMesh = new THREE.InstancedMesh(bldgGeo, bldgMat, validBuildings.length);
+      const bldgColor = new THREE.Color();
+
+      validBuildings.forEach((b, bIdx) => {
+        dummy.position.set(b.pos.x, b.pos.y + b.h / 2 - 0.5, b.pos.z);
+        dummy.rotation.set(0, b.rotY, 0);
+        dummy.scale.set(b.w, b.h, b.d);
+        dummy.updateMatrix();
+        bldgMesh.setMatrixAt(bIdx, dummy.matrix);
+        bldgColor.setHSL(b.hue, 0.14, b.lum);
+        bldgMesh.setColorAt(bIdx, bldgColor);
+      });
+      bldgMesh.instanceMatrix.needsUpdate = true;
+      if (bldgMesh.instanceColor) bldgMesh.instanceColor.needsUpdate = true;
+      bldgMesh.computeBoundingSphere();
+      groundGroup.add(bldgMesh);
+    }
+  }
+
+  if (scenicSamples.length > 0) {
+    // Composite Pine / Cypress Trees (Trunks + Foliage Cones) strictly clear of all roads
+    const treeAttempts = Math.min(180, scenicSamples.length);
+    const validTrees: { pos: THREE.Vector3; sc: number; rotY: number; idx: number }[] = [];
+
+    for (let i = 0; i < treeAttempts; i++) {
+      const sample =
+        scenicSamples[Math.floor((i / treeAttempts) * scenicSamples.length) % scenicSamples.length];
+      const side = i % 2 === 0 ? 1 : -1;
+      const offset = halfW + 8.5 + ((i * 23) % 32);
+      const pos = sample.point.clone().addScaledVector(sample.right, side * offset);
+      const sc = 0.82 + ((i * 13) % 45) / 100;
+      if (!isClearOfAllRoads(pos.x, pos.z, 2.8 * sc + 2.4)) continue;
+      validTrees.push({ pos, sc, rotY: i * 0.7, idx: i });
+    }
+
+    if (validTrees.length > 0) {
+      const trunkGeo = new THREE.CylinderGeometry(0.28, 0.42, 3.2, 8);
+      const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c4033, roughness: 0.92 });
+      const canopyGeo = new THREE.ConeGeometry(2.4, 6.8, 9);
+      const canopyMat = new THREE.MeshStandardMaterial({
+        color: mapDef.id === 'hard' ? 0x1e3a2f : 0x15803d,
+        roughness: 0.85,
+      });
+      disposables.push(trunkGeo, trunkMat, canopyGeo, canopyMat);
+
+      const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, validTrees.length);
+      const canopies = new THREE.InstancedMesh(canopyGeo, canopyMat, validTrees.length);
+      const tint = new THREE.Color();
+
+      validTrees.forEach((tr, i) => {
+        dummy.position.set(tr.pos.x, tr.pos.y + 1.4 * tr.sc, tr.pos.z);
+        dummy.rotation.set(0, tr.rotY, 0);
+        dummy.scale.set(tr.sc, tr.sc, tr.sc);
+        dummy.updateMatrix();
+        trunks.setMatrixAt(i, dummy.matrix);
+        worldColliders.push({
+          x: tr.pos.x,
+          z: tr.pos.z,
+          radius: 0.65 * tr.sc,
+          label: 'Pine Tree',
+          surface: 'hard',
+        });
+
+        dummy.position.set(tr.pos.x, tr.pos.y + 5.2 * tr.sc, tr.pos.z);
+        dummy.updateMatrix();
+        canopies.setMatrixAt(i, dummy.matrix);
+
+        if (mapDef.id === 'hard') {
+          tint.setHSL(0.42, 0.28, 0.22 + (tr.idx % 5) * 0.05);
+        } else {
+          tint.setHSL(0.32, 0.55, 0.26 + (tr.idx % 5) * 0.04);
+        }
+        canopies.setColorAt(i, tint);
+      });
+      trunks.instanceMatrix.needsUpdate = true;
+      canopies.instanceMatrix.needsUpdate = true;
+      if (canopies.instanceColor) canopies.instanceColor.needsUpdate = true;
+      trunks.computeBoundingSphere();
+      canopies.computeBoundingSphere();
+      groundGroup.add(trunks, canopies);
+    }
+
+    // Scenic Rocks / Boulders strictly clear of all roads
+    const rockAttempts = Math.min(64, scenicSamples.length);
+    const validRocks: {
+      pos: THREE.Vector3;
+      rx: number;
+      rz: number;
+      sx: number;
+      sy: number;
+    }[] = [];
+    for (let i = 0; i < rockAttempts; i++) {
+      const sample =
+        scenicSamples[
+          Math.floor(((i + 0.5) / rockAttempts) * scenicSamples.length) % scenicSamples.length
+        ];
+      const side = i % 2 === 0 ? -1 : 1;
+      const pos = sample.point
+        .clone()
+        .addScaledVector(sample.right, side * (halfW + 15 + (i % 4) * 8));
+      const sy = 1.0 + (i % 4) * 0.7;
+      const sx = 1.2 + (i % 3) * 0.5;
+      if (!isClearOfAllRoads(pos.x, pos.z, 3.2 * sx + 2.2)) continue;
+      validRocks.push({ pos, rx: i * 0.3, rz: i * 0.9, sx, sy });
+    }
+    if (validRocks.length > 0) {
+      const rockGeo = new THREE.DodecahedronGeometry(2.6, 0);
+      const rockMat = new THREE.MeshStandardMaterial({
+        color: mapDef.id === 'hard' ? 0x64748b : 0x78716c,
+        roughness: 0.9,
+      });
+      disposables.push(rockGeo, rockMat);
+      const rocks = new THREE.InstancedMesh(rockGeo, rockMat, validRocks.length);
+      validRocks.forEach((rk, i) => {
+        dummy.position.set(rk.pos.x, rk.pos.y + rk.sy * 0.8, rk.pos.z);
+        dummy.rotation.set(rk.rx, rk.rz, 0);
+        dummy.scale.set(rk.sx, rk.sy, 1.4);
+        dummy.updateMatrix();
+        rocks.setMatrixAt(i, dummy.matrix);
+      });
+      rocks.instanceMatrix.needsUpdate = true;
+      rocks.computeBoundingSphere();
+      groundGroup.add(rocks);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // AI TRAFFIC (Sedans, SUVs, Vans, City Buses) & ROAMING SHOULDER CYCLISTS
   // ---------------------------------------------------------------------------
-  const trafficColors = ['#cbd5e1', '#1d4ed8', '#eab308', '#475569', '#b91c1c', '#0f766e', '#f8fafc'];
+  // Rich modern European automotive clearcoat palette inspired by reference photos
+  const trafficColors = ['#dc2626', '#334155', '#1e3a5f', '#e5e7eb', '#18181b', '#0f766e', '#64748b'];
   const variants: ('sedan' | 'suv' | 'van' | 'bus')[] = ['sedan', 'suv', 'van', 'bus'];
   const traffic: TrafficAgent[] = [];
 
@@ -1745,6 +2055,13 @@ export function buildWorld(
     rig.root.rotation.y = heading;
     groundGroup.add(rig.root);
 
+    const hornPitchMap: Record<'sedan' | 'suv' | 'van' | 'bus', number> = {
+      sedan: 1.06 + (i % 2) * 0.06,
+      suv: 0.94,
+      van: 0.84,
+      bus: 0.68,
+    };
+
     traffic.push({
       rig,
       s,
@@ -1756,6 +2073,12 @@ export function buildWorld(
       heading,
       overtakenByPlayer: false,
       wasAheadOfPlayer: direction === 1 && s > 0.02 && s < 0.5,
+      variant,
+      hornPitch: hornPitchMap[variant],
+      hornCooldown: 0,
+      obstructTimer: 0,
+      overtakeOffset: 0,
+      isOvertaking: false,
     });
   }
 
@@ -1891,20 +2214,29 @@ export function buildWorld(
         maxLeftOffset = Math.max(maxLeftOffset, 34);
         maxRightOffset = Math.max(maxRightOffset, 34);
       }
-      // Upcoming intersection alert 5..55m ahead
+      // Upcoming intersection alert 2..78m ahead so learners can signal and slow before turns
       const fwdS = ((inter.s - chosenSample.s + 1) % 1) * totalLength;
-      if (inter.hasLights && fwdS > 2 && fwdS < 58) {
-        const signal: 'green' | 'amber' | 'red' =
-          inter.phase === 'main_green'
+      if (
+        (inter.hasLights || (inter.turnDirection && inter.turnDirection !== 'straight')) &&
+        fwdS > 2 &&
+        fwdS < 78
+      ) {
+        const signal: 'green' | 'amber' | 'red' = !inter.hasLights
+          ? 'green'
+          : inter.phase === 'main_green'
             ? 'green'
             : inter.phase === 'main_amber'
               ? 'amber'
               : 'red';
-        upcomingIntersection = {
-          name: inter.name,
-          signal,
-          distMeters: Math.round(fwdS),
-        };
+        if (!upcomingIntersection || fwdS < upcomingIntersection.distMeters) {
+          upcomingIntersection = {
+            name: inter.name,
+            signal,
+            distMeters: Math.round(fwdS),
+            turnDirection: inter.turnDirection,
+            turnLabel: inter.turnLabel,
+          };
+        }
       }
     }
 
@@ -2316,6 +2648,12 @@ export function buildWorld(
       speedKmh: number;
       marksDeducted: number;
     } | null = null;
+    let hornEvent: {
+      volume: number;
+      pitch: number;
+      pattern: 'tap' | 'double' | 'long';
+      message: string;
+    } | null = null;
 
     const fwdX = -Math.sin(playerHeading);
     const fwdZ = -Math.cos(playerHeading);
@@ -2510,18 +2848,70 @@ export function buildWorld(
           stepPedestrianCrash(cp.crash, cp.rig, dt);
           return;
         }
-        const pShouldWalk = inter.phase === 'cross_green' || Math.abs(cp.lateralPos) < halfW + 0.5;
-        if (pShouldWalk) {
-          cp.lateralPos += 1.6 * cp.dir * dt;
-          cp.phase += dt * 7.5;
-          if (cp.lateralPos > halfW + 2.5) cp.dir = -1;
-          if (cp.lateralPos < -halfW - 2.5) cp.dir = 1;
+        cp.yieldTimer = Math.max(0, cp.yieldTimer - dt);
+
+        const curPos = inter.sample.point
+          .clone()
+          .addScaledVector(inter.sample.right, cp.lateralPos)
+          .addScaledVector(inter.sample.tangent, -cp.zOff);
+
+        // Check if player or any AI traffic car is approaching this pedestrian's crosswalk lane
+        let carThreat = false;
+        const pDx = curPos.x - playerX;
+        const pDz = curPos.z - playerZ;
+        const pDist = Math.hypot(pDx, pDz);
+        if (pDist < 17 && playerSpeedMs > 1.0 && (pDx * fwdX + pDz * fwdZ) > 0.5) {
+          carThreat = true;
         }
-        const walkSwing = pShouldWalk ? Math.sin(cp.phase) * 0.55 : 0;
+        if (!carThreat) {
+          for (let ti = 0; ti < traffic.length; ti++) {
+            const ag = traffic[ti];
+            if (ag.currentSpeedMs < 1.2) continue;
+            const tdx = curPos.x - ag.worldPos.x;
+            const tdz = curPos.z - ag.worldPos.z;
+            const td = Math.hypot(tdx, tdz);
+            if (td < 15 && tdx * -Math.sin(ag.heading) + tdz * -Math.cos(ag.heading) > 0.8) {
+              carThreat = true;
+              break;
+            }
+          }
+        }
+
+        const honkedOrThreat = cp.yieldTimer > 0 || carThreat;
+        const onAsphalt = Math.abs(cp.lateralPos) < halfW + 0.55;
+        let movingNow = false;
+        let strideMult = 1.0;
+
+        if (honkedOrThreat) {
+          if (onAsphalt) {
+            // Urgently step/jog toward the nearest sidewalk curb to clear the lane
+            const escapeDir: 1 | -1 = cp.lateralPos >= 0 ? 1 : -1;
+            cp.dir = escapeDir;
+            const dodgeSpeed = cp.yieldTimer > 0 ? 3.9 : 3.1;
+            cp.lateralPos += dodgeSpeed * escapeDir * dt;
+            cp.phase += dt * 13.5;
+            movingNow = true;
+            strideMult = 1.3;
+          } else {
+            // Wait safely on the curb while vehicle passes or horn yield is active
+            movingNow = false;
+          }
+        } else {
+          const pShouldWalk = inter.phase === 'cross_green' || onAsphalt;
+          if (pShouldWalk) {
+            cp.lateralPos += 1.55 * cp.dir * dt;
+            cp.phase += dt * 7.5;
+            if (cp.lateralPos > halfW + 2.7) cp.dir = -1;
+            if (cp.lateralPos < -halfW - 2.7) cp.dir = 1;
+            movingNow = true;
+          }
+        }
+
+        const walkSwing = movingNow ? Math.sin(cp.phase) * 0.55 * strideMult : 0;
         cp.rig.leftLeg.rotation.set(walkSwing, 0, 0);
         cp.rig.rightLeg.rotation.set(-walkSwing, 0, 0);
-        cp.rig.leftKnee.rotation.x = pShouldWalk ? Math.max(0, -walkSwing * 0.7) : 0;
-        cp.rig.rightKnee.rotation.x = pShouldWalk ? Math.max(0, walkSwing * 0.7) : 0;
+        cp.rig.leftKnee.rotation.x = movingNow ? Math.max(0, -walkSwing * 0.7) : 0;
+        cp.rig.rightKnee.rotation.x = movingNow ? Math.max(0, walkSwing * 0.7) : 0;
         cp.rig.leftArm.rotation.set(-walkSwing * 0.8, 0, -0.08);
         cp.rig.rightArm.rotation.set(walkSwing * 0.8, 0, 0.08);
 
@@ -2532,11 +2922,17 @@ export function buildWorld(
         cp.rig.root.position.copy(pPos);
         cp.rig.root.rotation.y =
           Math.atan2(-inter.sample.tangent.x, -inter.sample.tangent.z) +
-          (cp.dir > 0 ? -Math.PI / 2 : Math.PI / 2);
+          (movingNow
+            ? cp.dir > 0
+              ? -Math.PI / 2
+              : Math.PI / 2
+            : cp.lateralPos >= 0
+              ? Math.PI / 2
+              : -Math.PI / 2);
 
         const dPed = Math.hypot(playerX - pPos.x, playerZ - pPos.z);
-        if (dPed < 5.0 && dPed >= 2.1) {
-          hazardWarning = 'PEDESTRIAN CROSSING — Yield at Crosswalk!';
+        if (dPed < 5.0 && dPed >= 2.1 && onAsphalt) {
+          hazardWarning = 'PEDESTRIAN CROSSING — Yield or Honk (H)!';
         }
         if (testCarImpact(pPos.x, pPos.z, 0.58, 'Crosswalk Pedestrian', 'soft', 0.28, null)) {
           const { outcome, marks } = classifyHumanImpact(playerSpeedMs);
@@ -2685,15 +3081,40 @@ export function buildWorld(
           return;
         }
         if (br.rolledHazard !== 'pedestrians') return;
-        pd.xOff += 1.45 * pd.dir * dt;
-        pd.phase += dt * 7;
-        if (pd.xOff > 4.6) pd.dir = -1;
-        if (pd.xOff < -4.6) pd.dir = 1;
-        const sw = Math.sin(pd.phase) * 0.55;
+        pd.yieldTimer = Math.max(0, pd.yieldTimer - dt);
+
+        const curPos = pd.anchor.point.clone().addScaledVector(pd.anchor.right, pd.xOff);
+        const dPdCheck = Math.hypot(playerX - curPos.x, playerZ - curPos.z);
+        const playerThreat =
+          dPdCheck < 16 &&
+          playerSpeedMs > 1.0 &&
+          (curPos.x - playerX) * fwdX + (curPos.z - playerZ) * fwdZ > 0.4;
+        const onLane = Math.abs(pd.xOff) < 4.4;
+        let moving = true;
+        let strideMult = 1.0;
+
+        if (pd.yieldTimer > 0 || playerThreat) {
+          if (onLane) {
+            const escapeDir: 1 | -1 = pd.xOff >= 0 ? 1 : -1;
+            pd.dir = escapeDir;
+            pd.xOff += (pd.yieldTimer > 0 ? 3.8 : 3.0) * escapeDir * dt;
+            pd.phase += dt * 13;
+            strideMult = 1.28;
+          } else {
+            moving = false;
+          }
+        } else {
+          pd.xOff += 1.45 * pd.dir * dt;
+          pd.phase += dt * 7;
+          if (pd.xOff > 4.9) pd.dir = -1;
+          if (pd.xOff < -4.9) pd.dir = 1;
+        }
+
+        const sw = moving ? Math.sin(pd.phase) * 0.55 * strideMult : 0;
         pd.rig.leftLeg.rotation.set(sw, 0, 0);
         pd.rig.rightLeg.rotation.set(-sw, 0, 0);
-        pd.rig.leftKnee.rotation.x = Math.max(0, -sw * 0.7);
-        pd.rig.rightKnee.rotation.x = Math.max(0, sw * 0.7);
+        pd.rig.leftKnee.rotation.x = moving ? Math.max(0, -sw * 0.7) : 0;
+        pd.rig.rightKnee.rotation.x = moving ? Math.max(0, sw * 0.7) : 0;
         pd.rig.leftArm.rotation.set(-sw * 0.75, 0, -0.08);
         pd.rig.rightArm.rotation.set(sw * 0.75, 0, 0.08);
 
@@ -2703,8 +3124,8 @@ export function buildWorld(
           Math.atan2(-pd.anchor.tangent.x, -pd.anchor.tangent.z) +
           (pd.dir > 0 ? -Math.PI / 2 : Math.PI / 2);
         const dPd = Math.hypot(playerX - pPos.x, playerZ - pPos.z);
-        if (dPd < 5.2 && dPd >= 2.0) {
-          hazardWarning = 'PEDESTRIANS ON DIVERSION — Brake Carefully!';
+        if (dPd < 5.2 && dPd >= 2.0 && onLane) {
+          hazardWarning = 'PEDESTRIANS ON DIVERSION — Brake or Honk (H)!';
         }
         if (testCarImpact(pPos.x, pPos.z, 0.58, 'Pedestrian', 'soft', 0.28, null)) {
           const { outcome, marks } = classifyHumanImpact(playerSpeedMs);
@@ -2780,6 +3201,16 @@ export function buildWorld(
         cv.rig.root.rotation.y =
           Math.atan2(-cv.anchor.tangent.x, -cv.anchor.tangent.z) +
           (cv.dir > 0 ? -Math.PI / 2 : Math.PI / 2);
+        const dVan = Math.hypot(playerX - cPos.x, playerZ - cPos.z);
+        if (dVan < 13 && playerSpeedMs < 3.5 && !hornEvent && nonHumanAccidentCooldown <= 0) {
+          nonHumanAccidentCooldown = 2.8;
+          hornEvent = {
+            volume: Math.max(0.45, 1 - dVan / 20),
+            pitch: 0.82,
+            pattern: 'double',
+            message: 'HONK! Crossroad Van — Clear the Junction!',
+          };
+        }
         testCarImpact(cPos.x, cPos.z, 1.65, 'Crossroad Delivery Van', 'metal', 1.15, 'vehicle');
       }
     });
@@ -2832,8 +3263,13 @@ export function buildWorld(
     for (let i = 0; i < traffic.length; i++) {
       const ag = traffic[i];
 
+      ag.hornCooldown = Math.max(0, ag.hornCooldown - dt);
       let targetSpeed = ag.baseSpeedMs;
       let braking = false;
+      let stoppedForRedLight = false;
+      let playerBlocking = false;
+      let headOnConflict = false;
+      let playerDistForHorn = 999;
 
       const dxP = playerX - ag.worldPos.x;
       const dzP = playerZ - ag.worldPos.z;
@@ -2841,14 +3277,23 @@ export function buildWorld(
       const tFwdX = -Math.sin(ag.heading);
       const tFwdZ = -Math.cos(ag.heading);
       const dotPlayer = dxP * tFwdX + dzP * tFwdZ;
+      const headingDot = fwdX * tFwdX + fwdZ * tFwdZ;
 
-      if (distPlayer < 22 && dotPlayer > 0) {
+      if (distPlayer < 25 && dotPlayer > 1.2) {
         const lateralToAgent = Math.abs(
           dxP * Math.cos(ag.heading) - dzP * Math.sin(ag.heading)
         );
-        if (lateralToAgent < 2.8) {
+        const alreadyShiftedPast = ag.isOvertaking && Math.abs(ag.overtakeOffset) > 1.35;
+        if (lateralToAgent < 2.8 && !alreadyShiftedPast) {
           targetSpeed = Math.min(targetSpeed, Math.max(0, (distPlayer - 6) * 1.4));
           braking = true;
+          const isOncomingFaceoff = headingDot < -0.35;
+          const playerTooSlow = playerSpeedMs < Math.max(2.2, ag.baseSpeedMs * 0.58);
+          if (isOncomingFaceoff || playerTooSlow) {
+            playerBlocking = true;
+            headOnConflict = isOncomingFaceoff;
+            playerDistForHorn = distPlayer;
+          }
         }
       }
 
@@ -2863,7 +3308,81 @@ export function buildWorld(
         if (distLightM > 6 && distLightM < 22) {
           targetSpeed = 0;
           braking = true;
+          stoppedForRedLight = true;
         }
+      }
+
+      // Check whether the opposing lane is clear so blocked cars behind can overtake a stationary driver
+      const oncomingLaneClear = (() => {
+        for (let j = 0; j < traffic.length; j++) {
+          if (i === j) continue;
+          const other = traffic[j];
+          if (other.direction === ag.direction) continue;
+          const dsFwd =
+            ag.direction === 1
+              ? (other.s - ag.s + 1) % 1
+              : (ag.s - other.s + 1) % 1;
+          const distAhead = dsFwd * totalLength;
+          const distBehind = (1 - dsFwd) * totalLength;
+          if (distAhead < 38 || distBehind < 10) return false;
+        }
+        return true;
+      })();
+
+      if (
+        !ag.isOvertaking &&
+        playerBlocking &&
+        !headOnConflict &&
+        !stoppedForRedLight &&
+        ag.obstructTimer > 1.35 &&
+        playerSpeedMs < 2.2 &&
+        distPlayer > 3.2 &&
+        oncomingLaneClear
+      ) {
+        ag.isOvertaking = true;
+      }
+
+      if (ag.isOvertaking) {
+        if (stoppedForRedLight || (!oncomingLaneClear && Math.abs(ag.overtakeOffset) < 1.1)) {
+          ag.isOvertaking = false;
+        } else if (dotPlayer < -6.5 || distPlayer > 26) {
+          ag.isOvertaking = false;
+        } else {
+          targetSpeed = Math.max(ag.baseSpeedMs * 0.96, 7.2);
+          braking = false;
+        }
+      }
+
+      if (playerBlocking && !ag.isOvertaking && (!stoppedForRedLight || headOnConflict)) {
+        ag.obstructTimer += dt;
+        const triggerAt = headOnConflict ? 0.14 : 0.65;
+        if (ag.obstructTimer >= triggerAt && ag.hornCooldown <= 0 && !hornEvent) {
+          const vol = Math.max(0.32, Math.min(1.0, 1.0 - (playerDistForHorn - 5) / 28));
+          const pattern: 'tap' | 'double' | 'long' = headOnConflict
+            ? 'long'
+            : ag.obstructTimer > 2.2
+              ? 'double'
+              : 'tap';
+          const vehicleName =
+            ag.variant === 'bus'
+              ? 'Bus'
+              : ag.variant === 'van'
+                ? 'Van'
+                : ag.variant === 'suv'
+                  ? 'SUV'
+                  : 'Driver';
+          hornEvent = {
+            volume: vol,
+            pitch: ag.hornPitch,
+            pattern,
+            message: headOnConflict
+              ? `HONK! Wrong Lane — Oncoming ${vehicleName}!`
+              : `HONK! ${vehicleName} Behind You — Keep Moving or Pull Aside!`,
+          };
+          ag.hornCooldown = headOnConflict ? 2.6 : 3.6 + (i % 3) * 0.4;
+        }
+      } else {
+        ag.obstructTimer = Math.max(0, ag.obstructTimer - dt * 1.4);
       }
 
       for (let j = 0; j < traffic.length; j++) {
@@ -2883,17 +3402,32 @@ export function buildWorld(
       ag.currentSpeedMs += (targetSpeed - ag.currentSpeedMs) * Math.min(1, 4.5 * dt);
       ag.rig.brakeMat.emissiveIntensity = braking ? 2.5 : 0.7;
 
+      // Smooth lateral lane-change offset while overtaking around a stopped player car
+      const prevOvertakeOffset = ag.overtakeOffset;
+      const targetOvertakeOffset = ag.isOvertaking ? -roadWidth * 0.48 * ag.direction : 0;
+      const maxLatRate = ag.isOvertaking ? 3.4 : 2.6;
+      const latDelta = targetOvertakeOffset - ag.overtakeOffset;
+      ag.overtakeOffset += Math.max(-maxLatRate * dt, Math.min(maxLatRate * dt, latDelta));
+      const latVel = (ag.overtakeOffset - prevOvertakeOffset) / Math.max(0.001, dt);
+
       const deltaS = ((ag.currentSpeedMs * dt) / totalLength) * ag.direction;
       ag.s = (ag.s + deltaS + 1) % 1;
 
       const sample = samples[Math.floor(ag.s * SAMPLE_COUNT) % SAMPLE_COUNT];
-      ag.worldPos.copy(sample.point).addScaledVector(sample.right, ag.laneOffset);
-      ag.heading =
+      ag.worldPos
+        .copy(sample.point)
+        .addScaledVector(sample.right, ag.laneOffset + ag.overtakeOffset);
+      const baseHeading =
         Math.atan2(-sample.tangent.x, -sample.tangent.z) +
         (ag.direction === -1 ? Math.PI : 0);
+      const laneChangeYaw = Math.max(
+        -0.18,
+        Math.min(0.18, -Math.atan2(latVel * ag.direction, Math.max(2.5, ag.currentSpeedMs)) * 0.68)
+      );
+      ag.heading = baseHeading;
 
       ag.rig.root.position.copy(ag.worldPos);
-      ag.rig.root.rotation.y = ag.heading;
+      ag.rig.root.rotation.y = baseHeading + laneChangeYaw;
       ag.rig.wheels.forEach((w) => {
         w.rotation.x -= (ag.currentSpeedMs / 0.34) * dt;
       });
@@ -2936,6 +3470,7 @@ export function buildWorld(
       diversionAlert,
       hazardWarning,
       accidentEvent,
+      hornEvent,
     };
   };
 
@@ -2976,12 +3511,21 @@ export function buildWorld(
 
   const resetActors = () => {
     nonHumanAccidentCooldown = 0;
+    traffic.forEach((ag) => {
+      ag.hornCooldown = 0;
+      ag.obstructTimer = 0;
+      ag.overtakeOffset = 0;
+      ag.isOvertaking = false;
+    });
     busStopPeds.forEach((bp) => {
       resetPedRig(bp.rig, bp.crash);
       bp.rig.root.position.y = bp.crash.baseY;
     });
     intersectionRuntimes.forEach((inter) => {
-      inter.crossPeds.forEach((cp) => resetPedRig(cp.rig, cp.crash));
+      inter.crossPeds.forEach((cp) => {
+        cp.yieldTimer = 0;
+        resetPedRig(cp.rig, cp.crash);
+      });
     });
     shoulderCyclists.forEach((cy) => resetCycRig(cy.rig, cy.crash));
     branchRuntimes.forEach((br) => {
@@ -2992,6 +3536,7 @@ export function buildWorld(
         c.rig.root.visible = false;
       });
       br.pedestrians.forEach((p) => {
+        p.yieldTimer = 0;
         resetPedRig(p.rig, p.crash);
         p.rig.root.visible = false;
       });
@@ -3004,6 +3549,45 @@ export function buildWorld(
         kn.mesh.rotation.set(0, kn.baseYaw, 0);
       });
     });
+  };
+
+  const triggerPlayerHorn = (
+    playerX: number,
+    playerZ: number,
+    playerHeading: number
+  ): number => {
+    const fwdX = -Math.sin(playerHeading);
+    const fwdZ = -Math.cos(playerHeading);
+    let alertedCount = 0;
+
+    intersectionRuntimes.forEach((inter) => {
+      inter.crossPeds.forEach((cp) => {
+        if (cp.crash.hitState !== 'none') return;
+        const dx = cp.rig.root.position.x - playerX;
+        const dz = cp.rig.root.position.z - playerZ;
+        const dist = Math.hypot(dx, dz);
+        if (dist < 42 && (dist < 14 || dx * fwdX + dz * fwdZ > -2)) {
+          cp.yieldTimer = 4.2;
+          alertedCount++;
+        }
+      });
+    });
+
+    branchRuntimes.forEach((br) => {
+      if (br.rolledHazard !== 'pedestrians') return;
+      br.pedestrians.forEach((pd) => {
+        if (pd.crash.hitState !== 'none') return;
+        const dx = pd.rig.root.position.x - playerX;
+        const dz = pd.rig.root.position.z - playerZ;
+        const dist = Math.hypot(dx, dz);
+        if (dist < 42 && (dist < 14 || dx * fwdX + dz * fwdZ > -2)) {
+          pd.yieldTimer = 4.2;
+          alertedCount++;
+        }
+      });
+    });
+
+    return alertedCount;
   };
 
   return {
@@ -3021,6 +3605,7 @@ export function buildWorld(
     updateWeatherParticles,
     updateTraffic,
     resetActors,
+    triggerPlayerHorn,
     dispose: () => {
       disposables.forEach((d) => d.dispose());
       scene.remove(groundGroup);

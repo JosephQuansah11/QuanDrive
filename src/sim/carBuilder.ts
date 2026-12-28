@@ -587,6 +587,7 @@ export function buildPlayerCar(
   wiperRight.rotation.x = -0.78;
   wiperRight.add(new THREE.Mesh(wiperGeo, trimMat));
   chassisGroup.add(wiperRight);
+  exteriorHideInCockpit.push(wiperLeft, wiperRight);
 
   // Aerodynamic Tear-Drop Side Mirrors + Amber Blinker Repeaters
   const mirrorHousingGeo = new THREE.SphereGeometry(0.09, 12, 10);
@@ -770,6 +771,7 @@ export function buildPlayerCar(
   // ---------------------------------------------------------------------------
   const cockpitGroup = new THREE.Group();
   chassisGroup.add(cockpitGroup);
+  exteriorHideInCockpit.push(cockpitGroup);
 
   const carbonTex = createCarbonTexture();
   const clusterTex = createDashClusterTexture();
@@ -923,9 +925,30 @@ export function buildPlayerCar(
   frSteer.add(frSpin);
   root.add(flSteer, frSteer, rlSpin, rrSpin);
 
-  // Camera Anchors
+  // Hide all player car exterior geometry (bonnet, fenders, mirrors, wheels, tires, 3D dash) in cockpit view
+  // so only the realistic full-screen dashboard overlay & open road ahead are visible (keep SpotLights active).
+  exteriorHideInCockpit.push(flSteer, frSteer, rlSpin, rrSpin, contactShadow);
+  chassisGroup.children.forEach((child) => {
+    if (
+      child === headlightLeft ||
+      child === headlightRight ||
+      child === headlightLeft.target ||
+      child === headlightRight.target ||
+      child === fogLightLeft ||
+      child === fogLightRight ||
+      child === fogLightLeft.target ||
+      child === fogLightRight.target
+    ) {
+      return;
+    }
+    if (!exteriorHideInCockpit.includes(child)) {
+      exteriorHideInCockpit.push(child);
+    }
+  });
+
+  // Camera Anchors (cockpit positioned at the left-hand-drive driver seat above the cowl)
   const cockpitAnchor = new THREE.Object3D();
-  cockpitAnchor.position.set(-0.34, Math.min(spec.height - 0.24, 1.04), 0.14);
+  cockpitAnchor.position.set(-spec.width * 0.36, Math.min(spec.height + 0.08, 1.28), -0.96);
   chassisGroup.add(cockpitAnchor);
 
   const hoodAnchor = new THREE.Object3D();
@@ -988,6 +1011,122 @@ export function buildPlayerCar(
   };
 }
 
+let _sharedAlloyTex: THREE.CanvasTexture | null = null;
+function getSharedAlloyTexture(): THREE.CanvasTexture {
+  if (_sharedAlloyTex) return _sharedAlloyTex;
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const ctx = c.getContext('2d')!;
+  const cx = 128;
+  const cy = 128;
+
+  // Dark tire sidewall backing + inner brake barrel
+  ctx.fillStyle = '#0c0d10';
+  ctx.fillRect(0, 0, 256, 256);
+
+  // Machined outer lip
+  const barrelGrad = ctx.createRadialGradient(cx, cy, 42, cx, cy, 118);
+  barrelGrad.addColorStop(0, '#3f4550');
+  barrelGrad.addColorStop(0.65, '#1b1f26');
+  barrelGrad.addColorStop(0.88, '#9ca3af');
+  barrelGrad.addColorStop(1, '#111318');
+  ctx.fillStyle = barrelGrad;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 122, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Subtle metallic brake rotor & red caliper
+  ctx.strokeStyle = '#6b7280';
+  ctx.lineWidth = 28;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 62, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.fillStyle = '#dc2626';
+  ctx.fillRect(cx + 38, cy - 24, 24, 48);
+
+  // 5 diamond-cut twin Y-spokes
+  for (let i = 0; i < 5; i++) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate((i * Math.PI * 2) / 5);
+    ctx.fillStyle = '#e5e7eb';
+    ctx.beginPath();
+    ctx.moveTo(-10, -24);
+    ctx.lineTo(-28, -110);
+    ctx.lineTo(-14, -114);
+    ctx.lineTo(0, -34);
+    ctx.lineTo(14, -114);
+    ctx.lineTo(28, -110);
+    ctx.lineTo(10, -24);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Center cap + 5 lug bolts
+  ctx.fillStyle = '#18181b';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 26, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 14, 0, Math.PI * 2);
+  ctx.stroke();
+  for (let i = 0; i < 5; i++) {
+    const a = (i * Math.PI * 2) / 5 + 0.31;
+    ctx.fillStyle = '#d1d5db';
+    ctx.beginPath();
+    ctx.arc(cx + Math.cos(a) * 33, cy + Math.sin(a) * 33, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  _sharedAlloyTex = tex;
+  return tex;
+}
+
+const _plateCache = new Map<string, THREE.CanvasTexture>();
+function getLicensePlateTexture(code: string): THREE.CanvasTexture {
+  const existing = _plateCache.get(code);
+  if (existing) return existing;
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 64;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(0, 0, 256, 64);
+  // Blue euro band
+  ctx.fillStyle = '#1d4ed8';
+  ctx.fillRect(0, 0, 34, 64);
+  ctx.fillStyle = '#facc15';
+  ctx.font = 'bold 14px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('★', 17, 26);
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = 'bold 12px sans-serif';
+  ctx.fillText('AP', 17, 50);
+  // Border
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(2, 2, 252, 60);
+  // Characters
+  ctx.fillStyle = '#0f172a';
+  ctx.font = 'bold 38px monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(code, 144, 34);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  _plateCache.set(code, tex);
+  return tex;
+}
+
 export function buildTrafficCar(
   variant: 'sedan' | 'suv' | 'van' | 'bus',
   colorHex: string,
@@ -995,95 +1134,106 @@ export function buildTrafficCar(
 ): TrafficCarRig {
   const root = new THREE.Group();
   const wheels: THREE.Object3D[] = [];
+  const seed = hashColorSeed(colorHex + variant);
 
   const isBus = variant === 'bus';
-  const length = isBus ? 9.4 : variant === 'van' ? 4.85 : variant === 'suv' ? 4.55 : 4.42;
+  const length = isBus ? 9.4 : variant === 'van' ? 4.85 : variant === 'suv' ? 4.55 : 4.28;
   const width = isBus ? 2.42 : variant === 'van' ? 1.96 : variant === 'suv' ? 1.90 : 1.84;
   const halfL = length * 0.5;
   const halfW = width * 0.5;
 
-  // Contact shadow
-  const shadowGeo = new THREE.PlaneGeometry(width * 1.32, length * 1.15);
+  // Ground contact shadow (wider & soft for realistic asphalt seating)
+  const shadowGeo = new THREE.PlaneGeometry(width * 1.38, length * 1.18);
   shadowGeo.rotateX(-Math.PI / 2);
   const shadowMat = new THREE.MeshBasicMaterial({
     map: shadowTex,
     transparent: true,
     depthWrite: false,
-    opacity: 0.48,
+    opacity: 0.58,
   });
   const shadow = new THREE.Mesh(shadowGeo, shadowMat);
   shadow.position.y = 0.025;
   root.add(shadow);
 
+  // High-gloss automotive clearcoat paint matching reference photos
   const paintMat = new THREE.MeshPhysicalMaterial({
     color: new THREE.Color(isBus ? '#eab308' : colorHex),
-    metalness: 0.48,
-    roughness: 0.28,
-    clearcoat: 0.85,
+    metalness: 0.62,
+    roughness: 0.16,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.06,
+  });
+  const glossBlackMat = new THREE.MeshPhysicalMaterial({
+    color: 0x0c0d10,
+    metalness: 0.4,
+    roughness: 0.14,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.06,
   });
   const glassMat = new THREE.MeshPhysicalMaterial({
-    color: 0x0f172a,
-    metalness: 0.25,
-    roughness: 0.08,
+    color: 0x0b1220,
+    metalness: 0.35,
+    roughness: 0.05,
     clearcoat: 1.0,
+    clearcoatRoughness: 0.04,
   });
   const trimMat = new THREE.MeshStandardMaterial({
     color: 0x18181b,
-    roughness: 0.72,
-    metalness: 0.2,
+    roughness: 0.58,
+    metalness: 0.28,
   });
-  const rimMat = new THREE.MeshStandardMaterial({
-    color: 0xd4d4d8,
-    metalness: 0.85,
-    roughness: 0.22,
+  const chromeMat = new THREE.MeshStandardMaterial({
+    color: 0xe2e8f0,
+    metalness: 0.96,
+    roughness: 0.14,
   });
   const tireMat = new THREE.MeshStandardMaterial({
-    color: 0x18181b,
-    roughness: 0.86,
+    color: 0x141518,
+    roughness: 0.88,
   });
 
-  // Build sculpted multi-station aerodynamic lofted body per vehicle class!
+  // Sculpted aerodynamic lofted body per class (sleek European hatchback/sedan, SUV, van, bus)
   let bodyStations: BodyStation[];
   let glassPts: [number, number][];
-  let glassWidthRatio = 0.78;
+  let glassWidthRatio = 0.80;
 
   if (variant === 'sedan') {
     bodyStations = [
-      { z: -halfL - 0.02, yBot: 0.24, yBelt: 0.42, yRoof: 0.56, wBot: halfW * 0.70, wBelt: halfW * 0.82, wRoof: halfW * 0.72 },
-      { z: -halfL + 0.28, yBot: 0.21, yBelt: 0.58, yRoof: 0.68, wBot: halfW * 0.90, wBelt: halfW * 0.98, wRoof: halfW * 0.86 },
-      { z: -halfL * 0.42, yBot: 0.20, yBelt: 0.72, yRoof: 0.77, wBot: halfW * 0.94, wBelt: halfW * 1.02, wRoof: halfW * 0.86 },
-      { z: -halfL * 0.12, yBot: 0.19, yBelt: 0.84, yRoof: 1.38, wBot: halfW * 0.93, wBelt: halfW * 0.99, wRoof: halfW * 0.72 },
-      { z: halfL * 0.28, yBot: 0.19, yBelt: 0.86, yRoof: 1.39, wBot: halfW * 0.93, wBelt: halfW * 1.00, wRoof: halfW * 0.71 },
-      { z: halfL * 0.62, yBot: 0.22, yBelt: 0.84, yRoof: 0.92, wBot: halfW * 0.92, wBelt: halfW * 1.01, wRoof: halfW * 0.82 },
-      { z: halfL - 0.22, yBot: 0.24, yBelt: 0.78, yRoof: 0.86, wBot: halfW * 0.86, wBelt: halfW * 0.95, wRoof: halfW * 0.80 },
-      { z: halfL + 0.02, yBot: 0.28, yBelt: 0.62, yRoof: 0.76, wBot: halfW * 0.70, wBelt: halfW * 0.84, wRoof: halfW * 0.74 },
+      { z: -halfL - 0.03, yBot: 0.22, yBelt: 0.44, yRoof: 0.58, wBot: halfW * 0.72, wBelt: halfW * 0.86, wRoof: halfW * 0.76 },
+      { z: -halfL + 0.30, yBot: 0.19, yBelt: 0.62, yRoof: 0.72, wBot: halfW * 0.91, wBelt: halfW * 0.99, wRoof: halfW * 0.88 },
+      { z: -halfL * 0.38, yBot: 0.18, yBelt: 0.75, yRoof: 0.80, wBot: halfW * 0.95, wBelt: halfW * 1.03, wRoof: halfW * 0.88 },
+      { z: -halfL * 0.10, yBot: 0.18, yBelt: 0.86, yRoof: 1.40, wBot: halfW * 0.94, wBelt: halfW * 1.00, wRoof: halfW * 0.75 },
+      { z: halfL * 0.44, yBot: 0.18, yBelt: 0.88, yRoof: 1.41, wBot: halfW * 0.94, wBelt: halfW * 1.01, wRoof: halfW * 0.74 },
+      { z: halfL * 0.76, yBot: 0.21, yBelt: 0.86, yRoof: 1.06, wBot: halfW * 0.91, wBelt: halfW * 0.99, wRoof: halfW * 0.81 },
+      { z: halfL - 0.18, yBot: 0.22, yBelt: 0.80, yRoof: 0.90, wBot: halfW * 0.87, wBelt: halfW * 0.96, wRoof: halfW * 0.82 },
+      { z: halfL + 0.03, yBot: 0.26, yBelt: 0.60, yRoof: 0.78, wBot: halfW * 0.72, wBelt: halfW * 0.86, wRoof: halfW * 0.76 },
     ];
     glassPts = [
-      [-halfL * 0.40, 0.78],
-      [-halfL * 0.10, 1.34],
-      [halfL * 0.26, 1.34],
-      [halfL * 0.58, 0.88],
-      [halfL * 0.52, 0.78],
+      [-halfL * 0.36, 0.81],
+      [-halfL * 0.08, 1.37],
+      [halfL * 0.44, 1.37],
+      [halfL * 0.74, 0.95],
+      [halfL * 0.66, 0.82],
     ];
-    glassWidthRatio = 0.76;
+    glassWidthRatio = 0.79;
   } else if (variant === 'suv') {
     bodyStations = [
-      { z: -halfL - 0.02, yBot: 0.28, yBelt: 0.52, yRoof: 0.72, wBot: halfW * 0.74, wBelt: halfW * 0.86, wRoof: halfW * 0.78 },
-      { z: -halfL + 0.30, yBot: 0.26, yBelt: 0.74, yRoof: 0.88, wBot: halfW * 0.92, wBelt: halfW * 1.00, wRoof: halfW * 0.90 },
-      { z: -halfL * 0.38, yBot: 0.25, yBelt: 0.88, yRoof: 0.94, wBot: halfW * 0.94, wBelt: halfW * 1.03, wRoof: halfW * 0.90 },
-      { z: -halfL * 0.12, yBot: 0.24, yBelt: 0.94, yRoof: 1.66, wBot: halfW * 0.94, wBelt: halfW * 1.01, wRoof: halfW * 0.78 },
-      { z: halfL * 0.54, yBot: 0.24, yBelt: 0.96, yRoof: 1.64, wBot: halfW * 0.94, wBelt: halfW * 1.02, wRoof: halfW * 0.76 },
-      { z: halfL - 0.18, yBot: 0.28, yBelt: 0.92, yRoof: 1.52, wBot: halfW * 0.88, wBelt: halfW * 0.96, wRoof: halfW * 0.76 },
-      { z: halfL + 0.02, yBot: 0.32, yBelt: 0.72, yRoof: 1.02, wBot: halfW * 0.74, wBelt: halfW * 0.86, wRoof: halfW * 0.74 },
+      { z: -halfL - 0.03, yBot: 0.28, yBelt: 0.54, yRoof: 0.74, wBot: halfW * 0.74, wBelt: halfW * 0.88, wRoof: halfW * 0.80 },
+      { z: -halfL + 0.30, yBot: 0.25, yBelt: 0.76, yRoof: 0.90, wBot: halfW * 0.92, wBelt: halfW * 1.01, wRoof: halfW * 0.91 },
+      { z: -halfL * 0.38, yBot: 0.24, yBelt: 0.90, yRoof: 0.96, wBot: halfW * 0.95, wBelt: halfW * 1.04, wRoof: halfW * 0.91 },
+      { z: -halfL * 0.12, yBot: 0.24, yBelt: 0.96, yRoof: 1.66, wBot: halfW * 0.95, wBelt: halfW * 1.02, wRoof: halfW * 0.80 },
+      { z: halfL * 0.56, yBot: 0.24, yBelt: 0.98, yRoof: 1.64, wBot: halfW * 0.95, wBelt: halfW * 1.02, wRoof: halfW * 0.78 },
+      { z: halfL - 0.18, yBot: 0.27, yBelt: 0.94, yRoof: 1.54, wBot: halfW * 0.89, wBelt: halfW * 0.97, wRoof: halfW * 0.78 },
+      { z: halfL + 0.03, yBot: 0.31, yBelt: 0.72, yRoof: 1.02, wBot: halfW * 0.75, wBelt: halfW * 0.88, wRoof: halfW * 0.76 },
     ];
     glassPts = [
-      [-halfL * 0.36, 0.93],
-      [-halfL * 0.10, 1.60],
-      [halfL * 0.56, 1.58],
-      [halfL * 0.84, 1.02],
-      [halfL * 0.78, 0.92],
+      [-halfL * 0.36, 0.95],
+      [-halfL * 0.10, 1.61],
+      [halfL * 0.58, 1.59],
+      [halfL * 0.86, 1.04],
+      [halfL * 0.78, 0.94],
     ];
-    glassWidthRatio = 0.82;
+    glassWidthRatio = 0.84;
   } else if (variant === 'van') {
     bodyStations = [
       { z: -halfL - 0.02, yBot: 0.24, yBelt: 0.58, yRoof: 0.86, wBot: halfW * 0.78, wBelt: halfW * 0.88, wRoof: halfW * 0.82 },
@@ -1101,7 +1251,6 @@ export function buildTrafficCar(
     ];
     glassWidthRatio = 0.86;
   } else {
-    // Modern City Transit Bus (swept windshield, chamfered nose/tail corners, tall window band)
     bodyStations = [
       { z: -halfL - 0.02, yBot: 0.32, yBelt: 1.02, yRoof: 2.52, wBot: halfW * 0.88, wBelt: halfW * 0.94, wRoof: halfW * 0.86 },
       { z: -halfL + 0.35, yBot: 0.28, yBelt: 1.18, yRoof: 2.74, wBot: halfW * 0.98, wBelt: halfW * 1.00, wRoof: halfW * 0.94 },
@@ -1123,28 +1272,127 @@ export function buildTrafficCar(
   hullMesh.receiveShadow = true;
   root.add(hullMesh);
 
+  // Two-tone gloss black roof cap, spoiler & shark-fin antenna for modern hatch/SUV look (like red/black reference)
+  if (variant === 'sedan' || variant === 'suv') {
+    const roofY = variant === 'suv' ? 1.65 : 1.40;
+    const roofCap = new THREE.Mesh(
+      new THREE.BoxGeometry(width * 0.72, 0.05, length * 0.44),
+      glossBlackMat
+    );
+    roofCap.position.set(0, roofY, length * 0.10);
+    root.add(roofCap);
+
+    // Rear tailgate gloss-black spoiler lip
+    const spoiler = new THREE.Mesh(
+      new THREE.BoxGeometry(width * 0.68, 0.05, 0.24),
+      glossBlackMat
+    );
+    spoiler.position.set(0, roofY - 0.02, halfL * 0.56);
+    spoiler.rotation.x = 0.14;
+    root.add(spoiler);
+
+    // High-mount center LED brake strip inside spoiler
+    const hmsl = new THREE.Mesh(
+      new THREE.BoxGeometry(width * 0.28, 0.022, 0.04),
+      new THREE.MeshStandardMaterial({ color: 0xdc2626, emissive: 0xef4444, emissiveIntensity: 1.5 })
+    );
+    hmsl.position.set(0, roofY - 0.03, halfL * 0.67);
+    root.add(hmsl);
+
+    // Shark-fin antenna
+    const fin = new THREE.Mesh(new THREE.ConeGeometry(0.05, 0.12, 4), glossBlackMat);
+    fin.scale.set(0.45, 1, 1.8);
+    fin.position.set(0, roofY + 0.06, halfL * 0.34);
+    root.add(fin);
+
+    // Rear wiper blade sitting on hatchback glass
+    const rWiper = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.018, 0.022), trimMat);
+    rWiper.position.set(0.12, variant === 'suv' ? 1.08 : 0.96, halfL * 0.79);
+    rWiper.rotation.z = -0.1;
+    root.add(rWiper);
+  }
+
   // Recessed/Inset Tinted Wraparound Window Canopy
   const glassGeo = buildGreenhouseGeometry(halfW, glassPts, glassWidthRatio);
   const glassMesh = new THREE.Mesh(glassGeo, glassMat);
   glassMesh.position.y = 0.01;
   root.add(glassMesh);
 
-  // Front Grille & Lower Bumper Apron
-  const grilleY = isBus ? 0.72 : variant === 'suv' ? 0.56 : 0.44;
+  // Side door handles & waist trim
+  if (!isBus) {
+    const handleGeo = new THREE.BoxGeometry(0.04, 0.03, 0.16);
+    [-1, 1].forEach((side) => {
+      const hFront = new THREE.Mesh(handleGeo, paintMat);
+      hFront.position.set(side * (halfW * 0.99), variant === 'van' ? 0.98 : 0.80, 0.12);
+      root.add(hFront);
+      if (variant !== 'van') {
+        const hRear = new THREE.Mesh(handleGeo, paintMat);
+        hRear.position.set(side * (halfW * 0.99), 0.82, halfL * 0.42);
+        root.add(hRear);
+      }
+    });
+  }
+
+  // Front Grille with horizontal chrome bar & Lower Splitter Apron
+  const grilleY = isBus ? 0.72 : variant === 'suv' ? 0.56 : 0.45;
   const grille = new THREE.Mesh(
-    new THREE.BoxGeometry(width * 0.54, isBus ? 0.26 : 0.18, 0.08),
+    new THREE.BoxGeometry(width * 0.56, isBus ? 0.28 : 0.20, 0.08),
+    glossBlackMat
+  );
+  grille.position.set(0, grilleY, -halfL - 0.015);
+  root.add(grille);
+  const chromeBar = new THREE.Mesh(new THREE.BoxGeometry(width * 0.50, 0.025, 0.095), chromeMat);
+  chromeBar.position.set(0, grilleY + 0.02, -halfL - 0.015);
+  root.add(chromeBar);
+
+  // Sculpted Rear Diffuser + Twin Chrome Exhaust Tips + Lower Reflectors
+  const rearDiffuser = new THREE.Mesh(
+    new THREE.BoxGeometry(width * 0.82, 0.14, 0.13),
     trimMat
   );
-  grille.position.set(0, grilleY, -halfL - 0.01);
-  root.add(grille);
+  rearDiffuser.position.set(0, 0.28, halfL + 0.015);
+  root.add(rearDiffuser);
 
-  const bumperGeo = new THREE.BoxGeometry(width * 0.90, 0.12, 0.12);
-  const rearBumper = new THREE.Mesh(bumperGeo, trimMat);
-  rearBumper.position.set(0, 0.30, halfL + 0.01);
-  root.add(rearBumper);
+  if (!isBus) {
+    const tipGeo = new THREE.CylinderGeometry(0.038, 0.038, 0.12, 12);
+    tipGeo.rotateX(Math.PI / 2);
+    [width * 0.24, width * 0.30].forEach((ex) => {
+      const tip = new THREE.Mesh(tipGeo, chromeMat);
+      tip.position.set(ex, 0.26, halfL + 0.07);
+      root.add(tip);
+    });
+    // Vertical red bumper reflectors
+    const refMat = new THREE.MeshStandardMaterial({
+      color: 0xb91c1c,
+      emissive: 0x7f1d1d,
+      emissiveIntensity: 0.65,
+    });
+    const refGeo = new THREE.BoxGeometry(0.04, 0.15, 0.04);
+    [-width * 0.38, width * 0.38].forEach((rx) => {
+      const ref = new THREE.Mesh(refGeo, refMat);
+      ref.position.set(rx, 0.43, halfL + 0.01);
+      root.add(ref);
+    });
+  }
+
+  // European-Style Front & Rear License Plates
+  const plateCode = `${String.fromCharCode(65 + (seed % 26))}${String.fromCharCode(65 + ((seed >> 3) % 26))} ${10 + (seed % 89)}${String.fromCharCode(65 + ((seed >> 6) % 26))}`;
+  const plateMat = new THREE.MeshStandardMaterial({
+    map: getLicensePlateTexture(plateCode),
+    roughness: 0.35,
+  });
+  const plateGeo = new THREE.PlaneGeometry(0.52, 0.12);
+  const rearPlate = new THREE.Mesh(plateGeo, plateMat);
+  rearPlate.position.set(0, isBus ? 0.56 : 0.46, halfL + 0.085);
+  root.add(rearPlate);
+
+  const frontPlate = new THREE.Mesh(plateGeo, plateMat);
+  frontPlate.position.set(0, isBus ? 0.50 : 0.33, -halfL - 0.065);
+  frontPlate.rotation.y = Math.PI;
+  root.add(frontPlate);
 
   // Flared Wheel Arches
-  const wheelR = isBus ? 0.48 : variant === 'van' || variant === 'suv' ? 0.37 : 0.33;
+  const wheelR = isBus ? 0.48 : variant === 'van' || variant === 'suv' ? 0.37 : 0.34;
   const wheelZ = length * 0.32;
   [
     [-halfW * 0.94, -wheelZ],
@@ -1152,21 +1400,25 @@ export function buildTrafficCar(
     [-halfW * 0.94, wheelZ],
     [halfW * 0.94, wheelZ],
   ].forEach(([fx, fz]) => {
-    const flare = createWheelArchFlare(wheelR + 0.03, 1.1, trimMat);
+    const flare = createWheelArchFlare(wheelR + 0.032, 1.12, trimMat);
     flare.position.set(fx, wheelR, fz);
     root.add(flare);
   });
 
-  // Side Mirrors
+  // Side Mirrors with Amber Repeater Strips
   if (!isBus) {
-    const mirGeo = new THREE.BoxGeometry(0.16, 0.09, 0.11);
+    const mirGeo = new THREE.BoxGeometry(0.18, 0.095, 0.12);
+    const repMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0xd97706, emissiveIntensity: 0.9 });
+    const repGeo = new THREE.BoxGeometry(0.13, 0.018, 0.025);
     [-1, 1].forEach((side) => {
-      const m = new THREE.Mesh(mirGeo, paintMat);
-      m.position.set(side * (halfW * 0.98), variant === 'van' ? 1.12 : 0.92, -halfL * 0.26);
+      const m = new THREE.Mesh(mirGeo, glossBlackMat);
+      m.position.set(side * (halfW * 0.99), variant === 'van' ? 1.12 : 0.92, -halfL * 0.24);
       root.add(m);
+      const rep = new THREE.Mesh(repGeo, repMat);
+      rep.position.set(side * (halfW * 1.00), variant === 'van' ? 1.10 : 0.90, -halfL * 0.29);
+      root.add(rep);
     });
   } else {
-    // Amber bus route destination LED bar above panoramic windshield
     const ledMat = new THREE.MeshStandardMaterial({
       color: 0xf59e0b,
       emissive: 0xf59e0b,
@@ -1176,58 +1428,77 @@ export function buildTrafficCar(
     led.position.set(0, 2.54, -halfL + 0.14);
     root.add(led);
 
-    // Roof AC pod
-    const acPod = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.22, 2.6), rimMat);
+    const acPod = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.22, 2.6), chromeMat);
     acPod.position.set(0, 2.86, 0.4);
     root.add(acPod);
   }
 
-  // Angled Headlights
+  // LED Projector Headlights + Crisp White DRL Strips
   const hlMat = new THREE.MeshStandardMaterial({
-    color: 0xfef3c7,
-    emissive: 0xfef08a,
-    emissiveIntensity: 1.6,
+    color: 0xf8fafc,
+    emissive: 0xe0f2fe,
+    emissiveIntensity: 1.9,
   });
-  const hlGeo = new THREE.BoxGeometry(0.28, 0.09, 0.07);
+  const hlGeo = new THREE.BoxGeometry(0.36, 0.095, 0.08);
   [-width * 0.34, width * 0.34].forEach((hx) => {
     const hl = new THREE.Mesh(hlGeo, hlMat);
-    hl.position.set(hx, isBus ? 0.85 : 0.54, -halfL + 0.02);
-    hl.rotation.y = Math.sign(hx) * -0.22;
+    hl.position.set(hx, isBus ? 0.85 : 0.56, -halfL + 0.01);
+    hl.rotation.y = Math.sign(hx) * -0.24;
     root.add(hl);
   });
 
-  // Taillights / Brake lights
+  // Wraparound Ruby LED Taillights with Amber Turn Inserts
   const brakeMat = new THREE.MeshStandardMaterial({
-    color: 0x991b1b,
+    color: 0x7f1d1d,
     emissive: 0xef4444,
-    emissiveIntensity: 0.75,
+    emissiveIntensity: 0.95,
   });
-  const tlGeo = new THREE.BoxGeometry(0.32, 0.09, 0.07);
-  [-width * 0.34, width * 0.34].forEach((tx) => {
+  const amberInsertMat = new THREE.MeshStandardMaterial({
+    color: 0xd97706,
+    emissive: 0xf59e0b,
+    emissiveIntensity: 0.35,
+  });
+  const tlGeo = new THREE.BoxGeometry(0.42, 0.105, 0.085);
+  const ambGeo = new THREE.BoxGeometry(0.14, 0.032, 0.09);
+  [-width * 0.33, width * 0.33].forEach((tx) => {
     const tl = new THREE.Mesh(tlGeo, brakeMat);
-    tl.position.set(tx, isBus ? 0.96 : 0.66, halfL - 0.02);
-    tl.rotation.y = Math.sign(tx) * 0.2;
+    tl.position.set(tx, isBus ? 0.96 : 0.68, halfL - 0.01);
+    tl.rotation.y = Math.sign(tx) * 0.24;
     root.add(tl);
+    const amb = new THREE.Mesh(ambGeo, amberInsertMat);
+    amb.position.set(tx + Math.sign(tx) * 0.08, isBus ? 0.95 : 0.68, halfL - 0.005);
+    amb.rotation.y = Math.sign(tx) * 0.24;
+    root.add(amb);
   });
 
-  // 4 Spinning Wheels with Tires + Alloy Hubs
-  const wheelW = isBus ? 0.28 : 0.24;
-  const tireGeo = new THREE.CylinderGeometry(wheelR, wheelR, wheelW, 18);
+  // 4 Spinning Machined Diamond-Cut Alloy Wheels
+  const wheelW = isBus ? 0.28 : 0.25;
+  const tireGeo = new THREE.CylinderGeometry(wheelR, wheelR, wheelW, 22);
   tireGeo.rotateZ(Math.PI / 2);
-  const alloyGeo = new THREE.CylinderGeometry(wheelR * 0.60, wheelR * 0.60, wheelW + 0.02, 14);
-  alloyGeo.rotateZ(Math.PI / 2);
+  const rimDiscGeo = new THREE.CircleGeometry(wheelR * 0.72, 24);
+  const alloyMat = new THREE.MeshStandardMaterial({
+    map: getSharedAlloyTexture(),
+    metalness: 0.72,
+    roughness: 0.26,
+  });
 
   const wheelPos: [number, number][] = [
-    [-halfW * 0.88, -wheelZ],
-    [halfW * 0.88, -wheelZ],
-    [-halfW * 0.88, wheelZ],
-    [halfW * 0.88, wheelZ],
+    [-halfW * 0.89, -wheelZ],
+    [halfW * 0.89, -wheelZ],
+    [-halfW * 0.89, wheelZ],
+    [halfW * 0.89, wheelZ],
   ];
   wheelPos.forEach(([wx, wz]) => {
     const wg = new THREE.Group();
     wg.position.set(wx, wheelR, wz);
     wg.add(new THREE.Mesh(tireGeo, tireMat));
-    wg.add(new THREE.Mesh(alloyGeo, rimMat));
+    const faceL = new THREE.Mesh(rimDiscGeo, alloyMat);
+    faceL.rotation.y = -Math.PI / 2;
+    faceL.position.x = -wheelW * 0.505;
+    const faceR = new THREE.Mesh(rimDiscGeo, alloyMat);
+    faceR.rotation.y = Math.PI / 2;
+    faceR.position.x = wheelW * 0.505;
+    wg.add(faceL, faceR);
     root.add(wg);
     wheels.push(wg);
   });
@@ -1608,73 +1879,147 @@ export function buildPedestrianRig(shirtHex: string): PedestrianRig {
   const skinHex = HUMAN_SKIN_PALETTE[seed % HUMAN_SKIN_PALETTE.length];
   const hairHex = HUMAN_HAIR_PALETTE[(seed + 1) % HUMAN_HAIR_PALETTE.length];
   const pantHex = HUMAN_PANT_PALETTE[(seed + 3) % HUMAN_PANT_PALETTE.length];
+  const accentColors = ['#1e3a8a', '#9f1239', '#0f766e', '#d97706', '#f1f5f9', '#4b5563', '#b45309'];
+  const accentHex = accentColors[(seed + 5) % accentColors.length];
+
+  // Diverse realistic builds & heights matching crosswalk reference photos
+  const heightScale = 0.91 + (seed % 5) * 0.04;
+  const buildScale = 0.93 + ((seed >> 2) % 4) * 0.07;
+  const wearsHeadscarf = seed % 6 === 0;
+  const wearsCap = !wearsHeadscarf && seed % 5 === 2;
+  const wearsGlasses = seed % 4 === 1;
+  const wearsJacket = seed % 3 === 0;
+  const wearsSkirt = !wearsCap && seed % 4 === 3;
+  const wearsBackpack = seed % 3 === 1;
+  const carriesTote = !wearsBackpack && seed % 4 === 2;
 
   const shirtMat = new THREE.MeshStandardMaterial({
     color: new THREE.Color(shirtHex),
     roughness: 0.72,
     metalness: 0.04,
   });
+  const layerMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(accentHex),
+    roughness: 0.76,
+    metalness: 0.04,
+  });
   const pantsMat = new THREE.MeshStandardMaterial({ color: pantHex, roughness: 0.84 });
-  const skinMat = new THREE.MeshStandardMaterial({ color: skinHex, roughness: 0.74 });
+  const skinMat = new THREE.MeshStandardMaterial({ color: skinHex, roughness: 0.72 });
   const hairMat = new THREE.MeshStandardMaterial({ color: hairHex, roughness: 0.86 });
-  const shoeMat = new THREE.MeshStandardMaterial({ color: 0x18181b, roughness: 0.65 });
+  const shoeMat = new THREE.MeshStandardMaterial({ color: seed % 2 === 0 ? 0x18181b : 0x57534e, roughness: 0.58 });
+  const soleMat = new THREE.MeshStandardMaterial({ color: 0xe5e7eb, roughness: 0.75 });
+  const bagMat = new THREE.MeshStandardMaterial({ color: seed % 2 === 0 ? 0x27272a : 0x3f2e22, roughness: 0.8 });
 
   // Ground Contact Shadow
-  const shadowGeo = new THREE.CircleGeometry(0.32, 16);
+  const shadowGeo = new THREE.CircleGeometry(0.36 * buildScale, 18);
   shadowGeo.rotateX(-Math.PI / 2);
   const shadowMesh = new THREE.Mesh(
     shadowGeo,
-    new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.34, depthWrite: false })
+    new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.36, depthWrite: false })
   );
   shadowMesh.position.y = 0.025;
   root.add(shadowMesh);
 
   // Body pivot group (allows clean whole-body tumble, kneel, sprawl on crash)
   const bodyGroup = new THREE.Group();
+  bodyGroup.scale.set(buildScale, heightScale, buildScale);
   root.add(bodyGroup);
 
-  // Torso Group (Pelvis + Anatomical Lathe Shirt + Collar)
+  // Torso Group (Pelvis + Anatomical Lathe Shirt + optional layered cardigan/jacket + belt)
   const torsoGroup = new THREE.Group();
   torsoGroup.position.set(0, 0.84, 0);
   bodyGroup.add(torsoGroup);
 
-  const pelvisMesh = new THREE.Mesh(new THREE.SphereGeometry(0.145, 12, 10), pantsMat);
-  pelvisMesh.scale.set(1.12, 0.65, 0.78);
+  const pelvisMesh = new THREE.Mesh(new THREE.SphereGeometry(0.148, 12, 10), wearsSkirt ? layerMat : pantsMat);
+  pelvisMesh.scale.set(1.12, 0.65, 0.80);
   pelvisMesh.position.set(0, 0.02, 0);
   torsoGroup.add(pelvisMesh);
 
-  const torsoMesh = new THREE.Mesh(makeHumanTorsoGeometry(0.50, 0.165, 0.135), shirtMat);
+  if (wearsSkirt) {
+    const skirtGeo = new THREE.CylinderGeometry(0.15, 0.22, 0.36, 16);
+    const skirt = new THREE.Mesh(skirtGeo, layerMat);
+    skirt.position.set(0, -0.14, 0);
+    skirt.castShadow = true;
+    torsoGroup.add(skirt);
+  } else {
+    const belt = new THREE.Mesh(new THREE.CylinderGeometry(0.148, 0.148, 0.036, 14), shoeMat);
+    belt.scale.set(1.06, 1, 0.72);
+    belt.position.set(0, 0.06, 0);
+    torsoGroup.add(belt);
+  }
+
+  const torsoMesh = new THREE.Mesh(makeHumanTorsoGeometry(0.50, 0.168, 0.138), shirtMat);
   torsoMesh.position.set(0, 0.02, 0);
   torsoMesh.castShadow = true;
   torsoGroup.add(torsoMesh);
 
-  // Head + Hair + Face attached at top of torso
-  const headGroup = createSculptedHead(skinMat, hairMat, false);
+  if (wearsJacket) {
+    // Open cardigan/jacket side panels
+    [-1, 1].forEach((side) => {
+      const panel = new THREE.Mesh(new THREE.CapsuleGeometry(0.065, 0.34, 6, 10), layerMat);
+      panel.scale.set(0.95, 1.0, 1.38);
+      panel.position.set(side * 0.115, 0.25, 0.02);
+      panel.castShadow = true;
+      torsoGroup.add(panel);
+    });
+  }
+
+  if (wearsBackpack) {
+    const pack = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.34, 0.13), bagMat);
+    pack.position.set(0, 0.28, 0.145);
+    pack.castShadow = true;
+    torsoGroup.add(pack);
+    const pocket = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.12, 0.04), layerMat);
+    pocket.position.set(0, 0.19, 0.215);
+    torsoGroup.add(pocket);
+  }
+
+  // Head + Hair + Face + realistic headwear variations
+  const headGroup = createSculptedHead(skinMat, hairMat, wearsGlasses);
   headGroup.position.set(0, 0.51, 0);
+  if (wearsHeadscarf) {
+    const scarfMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.85 });
+    const wrap = new THREE.Mesh(new THREE.SphereGeometry(0.132, 16, 14, 0, Math.PI * 2, 0, Math.PI * 0.72), scarfMat);
+    wrap.scale.set(0.98, 1.08, 1.04);
+    wrap.position.set(0, 0.155, 0.015);
+    const drape = new THREE.Mesh(new THREE.CylinderGeometry(0.105, 0.15, 0.18, 12), scarfMat);
+    drape.position.set(0, 0.02, 0.015);
+    headGroup.add(wrap, drape);
+  } else if (wearsCap) {
+    const capCrown = new THREE.Mesh(new THREE.SphereGeometry(0.124, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.5), layerMat);
+    capCrown.position.set(0, 0.168, 0.004);
+    const visor = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.016, 0.11), layerMat);
+    visor.position.set(0, 0.17, -0.115);
+    visor.rotation.x = 0.14;
+    headGroup.add(capCrown, visor);
+  }
   torsoGroup.add(headGroup);
 
-  // Articulated 2-segment Legs (Thigh -> Knee -> Calf -> Shoe)
+  // Articulated 2-segment Legs (Thigh -> Knee -> Calf -> Sneaker + Light Sole)
   const thighGeo = new THREE.CapsuleGeometry(0.068, 0.25, 6, 10);
   thighGeo.translate(0, -0.145, 0);
   const calfGeo = new THREE.CapsuleGeometry(0.052, 0.25, 6, 10);
   calfGeo.translate(0, -0.145, 0);
-  const shoeGeo = new THREE.CapsuleGeometry(0.048, 0.11, 6, 10);
+  const shoeGeo = new THREE.CapsuleGeometry(0.048, 0.115, 6, 10);
   shoeGeo.rotateX(Math.PI / 2);
+  const soleGeo = new THREE.BoxGeometry(0.095, 0.022, 0.21);
 
   const makePedLeg = (side: -1 | 1) => {
     const hip = new THREE.Group();
     hip.position.set(side * 0.10, 0.84, 0);
-    const thigh = new THREE.Mesh(thighGeo, pantsMat);
+    const thigh = new THREE.Mesh(thighGeo, wearsSkirt ? skinMat : pantsMat);
     thigh.castShadow = true;
 
     const knee = new THREE.Group();
     knee.position.set(0, -0.34, 0);
-    const calf = new THREE.Mesh(calfGeo, pantsMat);
+    const calf = new THREE.Mesh(calfGeo, wearsSkirt ? skinMat : pantsMat);
     calf.castShadow = true;
 
     const shoe = new THREE.Mesh(shoeGeo, shoeMat);
-    shoe.position.set(0, -0.39, -0.045);
-    knee.add(calf, shoe);
+    shoe.position.set(0, -0.385, -0.045);
+    const sole = new THREE.Mesh(soleGeo, soleMat);
+    sole.position.set(0, -0.422, -0.045);
+    knee.add(calf, shoe, sole);
 
     hip.add(thigh, knee);
     bodyGroup.add(hip);
@@ -1684,7 +2029,7 @@ export function buildPedestrianRig(shirtHex: string): PedestrianRig {
   const leftL = makePedLeg(-1);
   const rightL = makePedLeg(1);
 
-  // Articulated 2-segment Arms (Shoulder -> Upper Arm -> Forearm -> Hand)
+  // Articulated 2-segment Arms (Shoulder -> Upper Arm -> Forearm -> Hand + optional tote bag)
   const shoulderGeo = new THREE.SphereGeometry(0.058, 10, 8);
   const upperArmGeo = new THREE.CapsuleGeometry(0.048, 0.18, 6, 10);
   upperArmGeo.translate(0, -0.11, 0);
@@ -1696,17 +2041,24 @@ export function buildPedestrianRig(shirtHex: string): PedestrianRig {
     const arm = new THREE.Group();
     arm.position.set(side * 0.20, 1.30, 0);
     arm.rotation.z = side * 0.08;
-    const shoulder = new THREE.Mesh(shoulderGeo, shirtMat);
-    const upper = new THREE.Mesh(upperArmGeo, shirtMat);
+    const armMat = wearsJacket ? layerMat : shirtMat;
+    const shoulder = new THREE.Mesh(shoulderGeo, armMat);
+    const upper = new THREE.Mesh(upperArmGeo, armMat);
     upper.castShadow = true;
 
     const elbow = new THREE.Group();
     elbow.position.set(0, -0.22, 0);
-    elbow.rotation.x = 0.16; // natural slight forward bend at elbow
-    const forearm = new THREE.Mesh(forearmGeo, skinMat);
+    elbow.rotation.x = 0.16;
+    const forearm = new THREE.Mesh(forearmGeo, wearsJacket ? layerMat : skinMat);
     const hand = new THREE.Mesh(handGeo, skinMat);
     hand.position.set(0, -0.23, 0);
     elbow.add(forearm, hand);
+
+    if (carriesTote && side === 1) {
+      const tote = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.26, 0.28), bagMat);
+      tote.position.set(0.04, -0.34, 0);
+      elbow.add(tote);
+    }
 
     arm.add(shoulder, upper, elbow);
     bodyGroup.add(arm);

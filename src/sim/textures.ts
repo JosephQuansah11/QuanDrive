@@ -669,4 +669,137 @@ export function createCrosswalkTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+export function createRoadArrowTexture(
+  kind: 'straight' | 'left' | 'right',
+  maxAnisotropy: number
+): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 512;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, 256, 512);
 
+  // Subtle dark halo outline makes arrows crisp against both dry and wet asphalt
+  const paintColor =
+    kind === 'straight' ? 'rgba(248, 250, 252, 0.92)' : 'rgba(253, 224, 71, 0.96)';
+
+  ctx.save();
+  if (kind === 'right') {
+    ctx.translate(256, 0);
+    ctx.scale(-1, 1);
+  }
+
+  ctx.lineCap = 'butt';
+  ctx.lineJoin = 'round';
+
+  if (kind === 'straight') {
+    // Straight vertical arrow pointing toward top (-Z)
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.42)';
+    ctx.fillRect(102, 198, 52, 276);
+    ctx.beginPath();
+    ctx.moveTo(128, 30);
+    ctx.lineTo(220, 212);
+    ctx.lineTo(36, 212);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = paintColor;
+    ctx.fillRect(108, 198, 40, 266);
+    ctx.beginPath();
+    ctx.moveTo(128, 44);
+    ctx.lineTo(208, 206);
+    ctx.lineTo(48, 206);
+    ctx.closePath();
+    ctx.fill();
+  } else {
+    // Curved 90-degree left turn arrow (mirrored for right turn)
+    // Dark outline shadow pass
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.44)';
+    ctx.lineWidth = 52;
+    ctx.beginPath();
+    ctx.moveTo(164, 468);
+    ctx.lineTo(164, 240);
+    ctx.quadraticCurveTo(164, 152, 86, 152);
+    ctx.stroke();
+
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.44)';
+    ctx.beginPath();
+    ctx.moveTo(12, 152);
+    ctx.lineTo(116, 62);
+    ctx.lineTo(116, 242);
+    ctx.closePath();
+    ctx.fill();
+
+    // Bright painted arrow pass
+    ctx.strokeStyle = paintColor;
+    ctx.lineWidth = 40;
+    ctx.beginPath();
+    ctx.moveTo(164, 460);
+    ctx.lineTo(164, 240);
+    ctx.quadraticCurveTo(164, 152, 92, 152);
+    ctx.stroke();
+
+    ctx.fillStyle = paintColor;
+    ctx.beginPath();
+    ctx.moveTo(22, 152);
+    ctx.lineTo(110, 74);
+    ctx.lineTo(110, 230);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  ctx.restore();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = maxAnisotropy;
+  return tex;
+}
+
+export function createTurnSignTexture(
+  direction: 'left' | 'right',
+  label: string,
+  maxAnisotropy: number
+): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.beginPath();
+  ctx.roundRect(8, 8, 496, 240, 20);
+  ctx.fillStyle = '#f59e0b';
+  ctx.fill();
+  ctx.lineWidth = 10;
+  ctx.strokeStyle = '#09090b';
+  ctx.stroke();
+
+  // Inner black border accent
+  ctx.beginPath();
+  ctx.roundRect(22, 22, 468, 212, 14);
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = '#18181b';
+  ctx.stroke();
+
+  ctx.fillStyle = '#09090b';
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 40px sans-serif';
+  const headingText = direction === 'left' ? '↰ TURN LEFT' : 'TURN RIGHT ↱';
+  ctx.fillText(headingText, 256, 98);
+
+  ctx.font = 'bold 30px sans-serif';
+  ctx.fillText((label || 'CROSSROAD AHEAD').toUpperCase().slice(0, 24), 256, 158);
+
+  ctx.font = 'bold 22px monospace';
+  ctx.fillStyle = '#27272a';
+  ctx.fillText(
+    direction === 'left' ? 'SIGNAL [Z] · SLOW DOWN' : 'SIGNAL [X] · SLOW DOWN',
+    256,
+    206
+  );
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = maxAnisotropy;
+  return tex;
+}

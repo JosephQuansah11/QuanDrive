@@ -64,6 +64,8 @@ export interface IntersectionSpec {
   s: number;
   hasTrafficLights: boolean;
   hasCrosswalk: boolean;
+  turnDirection?: 'straight' | 'left' | 'right';
+  turnLabel?: string;
 }
 
 export interface BridgeSpec {

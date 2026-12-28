@@ -44,6 +44,8 @@ export interface SimCommandBridge {
   toggleWipers: () => void;
   toggleBlinker: (mode: 'left' | 'right' | 'hazard') => void;
   setTouchPedal: (pedal: 'clutch' | 'brake' | 'throttle', value: number) => void;
+  setTouchSteer: (dir: -1 | 0 | 1) => void;
+  honkHorn: () => void;
 }
 
 export interface MirrorLayout {
@@ -53,27 +55,34 @@ export interface MirrorLayout {
 }
 
 export function computeMirrorLayout(vw: number, vh: number): MirrorLayout {
-  const rearW = Math.min(252, Math.max(150, Math.round(vw * 0.21)));
-  const rearH = 70;
-  const sideW = Math.min(162, Math.max(110, Math.round(vw * 0.13)));
-  const sideH = 92;
-  const sideTop = Math.max(180, vh - 224 - sideH);
+  const isMobile = vw < 640;
+  const rearW = isMobile
+    ? Math.min(180, Math.max(120, Math.round(vw * 0.42)))
+    : Math.min(252, Math.max(150, Math.round(vw * 0.21)));
+  const rearH = isMobile ? 48 : 70;
+  const sideW = isMobile
+    ? Math.min(108, Math.max(76, Math.round(vw * 0.23)))
+    : Math.min(162, Math.max(110, Math.round(vw * 0.13)));
+  const sideH = isMobile ? 58 : 92;
+  const sideTop = isMobile
+    ? Math.max(118, Math.round(vh * 0.23))
+    : Math.max(180, vh - 224 - sideH);
 
   return {
     rear: {
       left: Math.round((vw - rearW) / 2),
-      top: 14,
+      top: isMobile ? 10 : 14,
       width: rearW,
       height: rearH,
     },
     left: {
-      left: 16,
+      left: isMobile ? 10 : 16,
       top: sideTop,
       width: sideW,
       height: sideH,
     },
     right: {
-      left: vw - 16 - sideW,
+      left: vw - (isMobile ? 10 : 16) - sideW,
       top: sideTop,
       width: sideW,
       height: sideH,
@@ -88,6 +97,7 @@ interface SimulatorCanvasProps {
   mirrorsEnabled: boolean;
   carConfig: CarCustomization;
   paused: boolean;
+  tiltSteer?: number;
   onTelemetry: (telemetry: VehicleTelemetry, gamepadActive: boolean, gamepadName: string) => void;
   onTaskEvent: (event: {
     trackS: number;
@@ -100,6 +110,8 @@ interface SimulatorCanvasProps {
       name: string;
       signal: 'green' | 'amber' | 'red';
       distMeters: number;
+      turnDirection?: 'straight' | 'left' | 'right';
+      turnLabel?: string;
     } | null;
     diversionPrompt: {
       name: string;
@@ -139,6 +151,7 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
   mirrorsEnabled,
   carConfig,
   paused,
+  tiltSteer = 0,
   onTelemetry,
   onTaskEvent,
   onCycleCamera,
@@ -153,6 +166,7 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
   const carConfigRef = useRef(carConfig);
   const pausedRef = useRef(paused);
   const mapIdRef = useRef(mapId);
+  const tiltSteerRef = useRef(tiltSteer);
   const onTelemetryRef = useRef(onTelemetry);
   const onTaskEventRef = useRef(onTaskEvent);
   const onCycleCameraRef = useRef(onCycleCamera);
@@ -164,6 +178,7 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
   carConfigRef.current = carConfig;
   pausedRef.current = paused;
   mapIdRef.current = mapId;
+  tiltSteerRef.current = tiltSteer;
   onTelemetryRef.current = onTelemetry;
   onTaskEventRef.current = onTaskEvent;
   onCycleCameraRef.current = onCycleCamera;
@@ -199,6 +214,7 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
     brake: 0,
     throttle: 0,
   });
+  const touchSteerRef = useRef<number>(0);
   const inputRef = useRef<InputState>({
     throttle: 0,
     brake: 0,
@@ -485,6 +501,44 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
         audioEngine.init();
         touchPedalsRef.current[pedal] = Math.max(0, Math.min(1, value));
       },
+      setTouchSteer: (dir) => {
+        audioEngine.init();
+        touchSteerRef.current = dir;
+      },
+      honkHorn: () => {
+        audioEngine.init();
+        const refs = sceneRefs.current;
+        if (!refs || !refs.world) return;
+        audioEngine.playPlayerHorn();
+        triggerGamepadRumble(0.12, 0.16, 130);
+        const yielded = refs.world.triggerPlayerHorn(
+          refs.physics.x,
+          refs.physics.z,
+          refs.physics.heading
+        );
+        if (yielded > 0) {
+          const activeMap = MAP_DEFINITIONS[mapIdRef.current];
+          const closest = refs.world.getClosestSample(
+            refs.physics.x,
+            refs.physics.z,
+            Math.hypot(refs.physics.vx, refs.physics.vz)
+          );
+          onTaskEventRef.current({
+            trackS: closest.sample.s,
+            speedKmh: Math.round(Math.hypot(refs.physics.vx, refs.physics.vz) * 3.6),
+            newOvertakes: 0,
+            collided: false,
+            currentZone: getZoneAtS(activeMap.zones, closest.sample.s),
+            activeFacility: closest.activeFacility,
+            upcomingIntersection: closest.upcomingIntersection,
+            diversionPrompt: closest.diversionPrompt,
+            diversionAlert: `Horn — ${yielded} pedestrian${yielded === 1 ? '' : 's'} stepped aside!`,
+            hazardWarning: null,
+            impactLabel: null,
+            accidentEvent: null,
+          });
+        }
+      },
     };
 
     const handleResize = () => {
@@ -629,6 +683,8 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
           } else if (code === 'KeyB') {
             toggleBlinker(refs.physics, 'hazard');
             if (refs.physics.blinker !== 'off') audioEngine.playBlinkerTick(true);
+          } else if (code === 'KeyH') {
+            bridgeRef.current?.honkHorn();
           }
         }
       }
@@ -759,6 +815,11 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
       let kSteer = 0;
       if (keys.has('KeyA') || keys.has('ArrowLeft')) kSteer -= 1;
       if (keys.has('KeyD') || keys.has('ArrowRight')) kSteer += 1;
+      if (touchSteerRef.current !== 0) {
+        kSteer = touchSteerRef.current;
+      } else if (Math.abs(kSteer) < 0.01 && Math.abs(tiltSteerRef.current) > 0.01) {
+        kSteer = tiltSteerRef.current;
+      }
       let handbrake =
         (keys.has('Space') && !spaceConsumedForUnlockRef.current) ||
         Boolean(refs?.physics.handbrakeLocked);
@@ -844,6 +905,9 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
             } else if (action === 'blocked_not_neutral') {
               audioEngine.playShiftClunk(false);
             }
+          }
+          if (gp.buttons[10]?.pressed && !prev[10]) {
+            bridgeRef.current?.honkHorn();
           }
           if (gp.buttons[11]?.pressed && !prev[11]) {
             refs.physics.wipersOn = !refs.physics.wipersOn;
@@ -1131,8 +1195,19 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
             audioEngine.playCasualtyAlert(trafficRes.accidentEvent.outcome);
           }
 
+          if (trafficRes.hornEvent) {
+            audioEngine.playTrafficHorn(
+              trafficRes.hornEvent.volume,
+              trafficRes.hornEvent.pitch,
+              trafficRes.hornEvent.pattern
+            );
+            triggerGamepadRumble(0.14, 0.2, trafficRes.hornEvent.pattern === 'long' ? 240 : 120);
+          }
+
           const anyCollided = trafficRes.collided || barrierCollided;
           const impactLabel = trafficRes.impactLabel || barrierImpactLabel;
+          const combinedHazardWarning =
+            trafficRes.hazardWarning || trafficRes.hornEvent?.message || null;
           const accidentEvent =
             trafficRes.accidentEvent ||
             (barrierCollided && speedKmh >= 18
@@ -1161,7 +1236,7 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
             anyCollided ||
             Boolean(accidentEvent) ||
             Boolean(trafficRes.diversionAlert) ||
-            Boolean(trafficRes.hazardWarning)
+            Boolean(combinedHazardWarning)
           ) {
             taskAccumulator = 0;
             const activeMap = MAP_DEFINITIONS[mapIdRef.current];
@@ -1176,7 +1251,7 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
               upcomingIntersection: closest.upcomingIntersection,
               diversionPrompt: closest.diversionPrompt,
               diversionAlert: trafficRes.diversionAlert,
-              hazardWarning: trafficRes.hazardWarning,
+              hazardWarning: combinedHazardWarning,
               impactLabel,
               accidentEvent,
             });
@@ -1281,9 +1356,10 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
         sunLight.target.updateMatrixWorld();
 
         const speedKmh = Math.hypot(physics.vx, physics.vz) * 3.6;
+        const hwyFactor = Math.max(0, speedKmh - 70);
         const targetFov = isCockpit
-          ? 72 + Math.min(10, speedKmh * 0.05)
-          : 64 + Math.min(12, speedKmh * 0.06);
+          ? 64 + Math.min(2, speedKmh * 0.02) + Math.min(8, hwyFactor * 0.08)
+          : 60 + Math.min(2, speedKmh * 0.02) + Math.min(9, hwyFactor * 0.09);
         if (Math.abs(camera.fov - targetFov) > 0.05) {
           camera.fov += (targetFov - camera.fov) * Math.min(1, 6 * rawDt);
           camera.updateProjectionMatrix();
@@ -1292,11 +1368,16 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
         if (cameraModeRef.current === 'cockpit') {
           carRig.cockpitAnchor.getWorldPosition(_camTargetPos);
           camera.position.copy(_camTargetPos);
-          _fwdVec.set(-Math.sin(physics.heading), 0, -Math.cos(physics.heading));
+          const cosH = Math.cos(physics.heading);
+          const sinH = Math.sin(physics.heading);
+          _fwdVec.set(-sinH, 0, -cosH);
           _camLookAt
             .copy(_camTargetPos)
             .addScaledVector(_fwdVec, 24)
-            .addScaledVector(_upVec, -0.55 + (physics.pitchRad + physics.shakePitch) * 6);
+            .addScaledVector(_upVec, -1.18 + (physics.pitchRad + physics.shakePitch) * 6);
+          // Shift vanishing point closer to the left-side driver view above the steering wheel
+          _camLookAt.x += cosH * 2.0;
+          _camLookAt.z -= sinH * 2.0;
           camera.lookAt(_camLookAt);
           camera.rotateZ(-(physics.rollRad + physics.shakeRoll) * 0.65);
         } else if (cameraModeRef.current === 'hood') {

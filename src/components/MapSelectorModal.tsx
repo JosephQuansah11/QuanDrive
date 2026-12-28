@@ -2,11 +2,13 @@ import React from 'react';
 import { ArrowRight, Clock, CloudRain, Compass, Lock, Trophy, X } from 'lucide-react';
 import { MAP_DEFINITIONS, WEATHER_PHYSICS } from '../sim/constants';
 import { DifficultyId, SavedProgress } from '../types/sim';
+import { STEERING_SHARPNESS_PRESETS } from './PreDriveSetupModal';
 
 interface MapSelectorModalProps {
   currentMapId: DifficultyId;
   progress: SavedProgress;
   onSelectMap: (id: DifficultyId) => void;
+  onChangeSteeringSharpness?: (val: number) => void;
   onClose: () => void;
 }
 
@@ -16,8 +18,11 @@ export const MapSelectorModal: React.FC<MapSelectorModalProps> = ({
   currentMapId,
   progress,
   onSelectMap,
+  onChangeSteeringSharpness,
   onClose,
 }) => {
+  const sharpness = Math.max(0.45, Math.min(1.65, progress.carConfig.steeringSensitivity));
+
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-zinc-950/80 p-4">
       <div className="flex max-h-[90vh] w-full max-w-4xl flex-col rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl">
@@ -39,6 +44,36 @@ export const MapSelectorModal: React.FC<MapSelectorModalProps> = ({
             <X className="h-5 w-5" />
           </button>
         </div>
+
+        {onChangeSteeringSharpness && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800/80 bg-zinc-900/50 px-6 py-2.5">
+            <span className="text-xs font-semibold text-zinc-200">
+              Steering Sharpness:{' '}
+              <span className="font-mono-num text-amber-300">
+                {Math.round(sharpness * 100)}%
+              </span>
+            </span>
+            <div className="flex items-center gap-1.5">
+              {STEERING_SHARPNESS_PRESETS.map((preset) => {
+                const selected = Math.abs(sharpness - preset.value) < 0.08;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => onChangeSteeringSharpness(preset.value)}
+                    className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      selected
+                        ? 'border-amber-400 bg-amber-500 text-zinc-950'
+                        : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <div className="grid gap-4 overflow-y-auto p-6 md:grid-cols-2">
           {ORDERED_MAPS.map((id) => {

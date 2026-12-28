@@ -249,23 +249,32 @@ export const WindshieldOverlay: React.FC<WindshieldOverlayProps> = ({
         }
       }
 
-      // Synchronized Wiper Arc Clearing when wipers are active in cockpit/hood view
+      // Synchronized Wiper Arc Clearing when wipers are active in cockpit view
       if (s.wipersOn && s.cameraMode === 'cockpit') {
-        const sweep = (Math.sin(s.wiperPhase) * 0.5 + 0.5) * 1.15;
-        const arcSpan = Math.max(0.18, sweep * 1.65);
-        const pivotY = h * 1.03;
-        const wiperRadius = h * 0.84;
+        const sweep = Math.sin(s.wiperPhase) * 0.5 + 0.5;
+        const startAngle = (-2 * Math.PI) / 180;
+        const endAngle = ((-2 - sweep * 92) * Math.PI) / 180;
+        const hBox = h * 0.70;
+        const scale = Math.max(w / 1440, hBox / 720);
+        const offsetX = (w - 1440 * scale) * 0.5;
+        const offsetY = hBox - 720 * scale;
 
         ctx.save();
         ctx.globalCompositeOperation = 'destination-out';
-        const clearAlpha = Math.min(0.92, 0.55 + Math.sin(s.wiperPhase) * 0.15);
+        const clearAlpha = Math.min(0.95, 0.78 + sweep * 0.17);
         ctx.fillStyle = `rgba(0, 0, 0, ${clearAlpha.toFixed(2)})`;
 
-        // Left & right driver/passenger wiper swept fans
-        for (const px of [w * 0.31, w * 0.69]) {
+        // Left & right windscreen wiper upward swept fans matching CockpitInteriorOverlay blades
+        for (const wiper of [
+          { basePx: 165, basePy: 690, radius: 555 },
+          { basePx: 755, basePy: 688, radius: 575 },
+        ]) {
+          const px = offsetX + wiper.basePx * scale;
+          const py = offsetY + wiper.basePy * scale;
+          const r = wiper.radius * scale;
           ctx.beginPath();
-          ctx.moveTo(px, pivotY);
-          ctx.arc(px, pivotY, wiperRadius, -Math.PI + 0.32, -Math.PI + 0.32 + arcSpan);
+          ctx.moveTo(px, py);
+          ctx.arc(px, py, r, startAngle, endAngle - 0.08, true);
           ctx.closePath();
           ctx.fill();
         }
