@@ -8,19 +8,24 @@ import {
   PedestrianRig,
   TrafficCarRig,
 } from './carBuilder';
+import { Reflector } from 'three/addons/objects/Reflector.js';
 import {
+  createBuildingFacadeTextures,
   createBusBayTexture,
+  createConcretePBRTextures,
   createContactShadowTexture,
   createCrosswalkTexture,
   createFacilitySignTexture,
   createForkDiversionSignTexture,
-  createGroundTexture,
+  createGroundPBRTextures,
+  createLightPoolTexture,
   createParkingLotTexture,
   createPavementMarkTexture,
   createRoadArrowTexture,
+  createRoadPBRTextures,
   createRoadSignTexture,
-  createRoadTexture,
   createTurnSignTexture,
+  createUnderpassShadowTexture,
   createWeatherParticleTexture,
 } from './textures';
 import {
@@ -132,6 +137,14 @@ export interface WorldContext {
     playerZ: number,
     dt: number
   ) => void;
+  updateReflections: (
+    weather: WeatherType,
+    roadX: number,
+    roadY: number,
+    roadZ: number,
+    tangentX: number,
+    tangentZ: number
+  ) => void;
   updateTraffic: (
     dt: number,
     playerX: number,
@@ -184,13 +197,55 @@ interface WorldCollider {
 export function buildWorld(
   scene: THREE.Scene,
   mapDef: MapDefinition,
-  maxAnisotropy: number
+  maxAnisotropy: number,
+  isSoftwareGl = false
 ): WorldContext {
   const groundGroup = new THREE.Group();
   scene.add(groundGroup);
 
   const disposables: { dispose: () => void }[] = [];
   const worldColliders: WorldCollider[] = [];
+  const nightSignMats: THREE.MeshStandardMaterial[] = [];
+  const lightPoolTex = createLightPoolTexture();
+  const underpassShadowTex = createUnderpassShadowTexture();
+  disposables.push(lightPoolTex, underpassShadowTex);
+
+  const lightPoolMat = new THREE.MeshBasicMaterial({
+    map: lightPoolTex,
+    transparent: true,
+    opacity: 0.0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
+  });
+  const catEyeMat = new THREE.MeshStandardMaterial({
+    color: 0xfef3c7,
+    emissive: 0xfbbf24,
+    emissiveIntensity: 0.35,
+    roughness: 0.2,
+    metalness: 0.4,
+  });
+  const bldgTrimMat = new THREE.MeshStandardMaterial({
+    color: 0x38bdf8,
+    emissive: 0x38bdf8,
+    emissiveIntensity: 0.08,
+    roughness: 0.2,
+  });
+  const busShelterLightMat = new THREE.MeshStandardMaterial({
+    color: 0xfef9c3,
+    emissive: 0xfde68a,
+    emissiveIntensity: 0.15,
+    roughness: 0.25,
+  });
+  const restLanternMat = new THREE.MeshStandardMaterial({
+    color: 0xfffbeb,
+    emissive: 0xf59e0b,
+    emissiveIntensity: 0.12,
+    roughness: 0.2,
+  });
+  disposables.push(lightPoolMat, catEyeMat, bldgTrimMat, busShelterLightMat, restLanternMat);
 
   // Build closed CatmullRomCurve3 with low tension so straights stay crisp and 90° turns are sharp
   const controlPts = mapDef.waypoints.map(([x, y, z]) => new THREE.Vector3(x, y, z));
@@ -207,14 +262,17 @@ export function buildWorld(
     samples.push({ s, point, tangent, right });
   }
 
-  // Terrain ground plane
-  const groundTex = createGroundTexture(maxAnisotropy, mapDef.id);
-  disposables.push(groundTex);
+  // Terrain ground plane with paired procedural PBR maps (albedo + roughness + bump)
+  const groundPBR = createGroundPBRTextures(maxAnisotropy, mapDef.id);
+  disposables.push(groundPBR.map, groundPBR.roughnessMap, groundPBR.bumpMap);
   const groundGeo = new THREE.PlaneGeometry(2400, 2400);
   groundGeo.rotateX(-Math.PI / 2);
   const groundMat = new THREE.MeshStandardMaterial({
-    map: groundTex,
-    roughness: 0.94,
+    map: groundPBR.map,
+    roughnessMap: groundPBR.roughnessMap,
+    bumpMap: groundPBR.bumpMap,
+    bumpScale: 0.16,
+    roughness: 1.0,
     metalness: 0.02,
   });
   disposables.push(groundGeo, groundMat);
@@ -223,6 +281,105 @@ export function buildWorld(
   groundMesh.receiveShadow = true;
   groundGroup.add(groundMesh);
 
+  // Track planar reflectors for clean GPU disposal and dynamic weather control
+  const waterReflectors: Reflector[] = [];
+
+  // Helper to attach a true real-time planar reflector beneath translucent water on GPU
+  const addReflectiveWater = (
+    w: number,
+    h: number,
+    posX: number,
+    posY: number,
+    posZ: number,
+    rotY: number,
+    surfaceMat: THREE.Material
+  ) => {
+    const wGeo = new THREE.PlaneGeometry(w, h);
+    disposables.push(wGeo);
+    if (!isSoftwareGl && w <= 220) {
+      const reflGeo = new THREE.PlaneGeometry(w, h);
+      const reflector = new Reflector(reflGeo, {
+        clipBias: 0.004,
+        textureWidth: 512,
+        textureHeight: 256,
+        color: 0x7aa5c4,
+      });
+      reflector.rotation.x = -Math.PI / 2;
+      reflector.rotation.z = -rotY;
+      reflector.position.set(posX, posY - 0.02, posZ);
+      groundGroup.add(reflector);
+      waterReflectors.push(reflector);
+      disposables.push(reflGeo);
+      const tint = new THREE.Mesh(wGeo, surfaceMat);
+      tint.rotation.x = -Math.PI / 2;
+      tint.rotation.z = -rotY;
+      tint.position.set(posX, posY, posZ);
+      groundGroup.add(tint);
+    } else {
+      const water = new THREE.Mesh(wGeo, surfaceMat);
+      water.rotation.x = -Math.PI / 2;
+      water.rotation.z = -rotY;
+      water.position.set(posX, posY, posZ);
+      groundGroup.add(water);
+    }
+  };
+
+  // Shared planar reflection plane for glistening wet/night asphalt sheen (GPU only, 1 pass!)
+  let wetRoadReflector: Reflector | null = null;
+  const wetSheenMat = new THREE.MeshPhysicalMaterial({
+    color: 0x0b1220,
+    transparent: true,
+    opacity: 0.0,
+    roughness: 0.08,
+    metalness: 0.85,
+    clearcoat: 1.0,
+    depthWrite: false,
+  });
+  disposables.push(wetSheenMat);
+  if (!isSoftwareGl) {
+    const wetReflGeo = new THREE.PlaneGeometry(mapDef.roadWidth * 0.96, 128);
+    wetRoadReflector = new Reflector(wetReflGeo, {
+      clipBias: 0.005,
+      textureWidth: 512,
+      textureHeight: 512,
+      color: 0x334155,
+    });
+    wetRoadReflector.rotation.x = -Math.PI / 2;
+    wetRoadReflector.visible = false;
+    const rMat = wetRoadReflector.material as THREE.ShaderMaterial;
+    rMat.transparent = true;
+    rMat.depthWrite = false;
+    rMat.polygonOffset = true;
+    rMat.polygonOffsetFactor = -2;
+    rMat.polygonOffsetUnits = -2;
+    // Track local road-corridor UV so reflection feathers softly to zero at road shoulders & ends
+    rMat.vertexShader = rMat.vertexShader
+      .replace('varying vec4 vUv;', 'varying vec4 vUv;\n\t\tvarying vec2 vRoadUv;')
+      .replace(
+        'vUv = textureMatrix * vec4( position, 1.0 );',
+        'vUv = textureMatrix * vec4( position, 1.0 );\n\t\t\tvRoadUv = uv;'
+      );
+    rMat.fragmentShader = rMat.fragmentShader
+      .replace(
+        'varying vec4 vUv;',
+        'varying vec4 vUv;\n\t\tvarying vec2 vRoadUv;\n\t\tuniform float uWetOpacity;'
+      )
+      .replace(
+        'gl_FragColor = vec4( blendOverlay( base.rgb, color ), 1.0 );',
+        'float sideFade = smoothstep(0.0, 0.14, vRoadUv.x) * smoothstep(1.0, 0.86, vRoadUv.x);\n' +
+          '\t\t\tfloat lenFade = smoothstep(0.0, 0.16, vRoadUv.y) * smoothstep(1.0, 0.72, vRoadUv.y);\n' +
+          '\t\t\tfloat alpha = uWetOpacity * sideFade * lenFade;\n' +
+          '\t\t\tvec3 reflCol = mix(color, base.rgb, 0.82);\n' +
+          '\t\t\tgl_FragColor = vec4(reflCol, alpha);'
+      )
+      .replace('#include <tonemapping_fragment>', '')
+      .replace('#include <colorspace_fragment>', '');
+    rMat.uniforms.uWetOpacity = { value: 0.0 };
+    rMat.needsUpdate = true;
+    groundGroup.add(wetRoadReflector);
+    disposables.push(wetReflGeo);
+  }
+
   // Coastal water plane for Easy map
   if (mapDef.id === 'easy') {
     const waterGeo = new THREE.PlaneGeometry(2200, 2200);
@@ -230,8 +387,9 @@ export function buildWorld(
     const waterMat = new THREE.MeshPhysicalMaterial({
       color: 0x0284c7,
       roughness: 0.14,
-      metalness: 0.2,
+      metalness: 0.25,
       clearcoat: 0.9,
+      envMapIntensity: 1.25,
     });
     disposables.push(waterGeo, waterMat);
     const water = new THREE.Mesh(waterGeo, waterMat);
@@ -289,18 +447,25 @@ export function buildWorld(
   roadGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   roadGeo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
   roadGeo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  // uv1 channel for baked road ambient occlusion & streetlight pool lightMap
+  roadGeo.setAttribute('uv1', new THREE.Float32BufferAttribute(uvs, 2));
   roadGeo.setIndex(indices);
   roadGeo.computeVertexNormals();
 
-  const roadTex = createRoadTexture(maxAnisotropy, mapDef.id);
-  disposables.push(roadGeo, roadTex);
+  const roadPBR = createRoadPBRTextures(maxAnisotropy, mapDef.id);
+  disposables.push(roadGeo, roadPBR.map, roadPBR.roughnessMap, roadPBR.bumpMap, roadPBR.lightMap);
 
   const roadMaterial = new THREE.MeshPhysicalMaterial({
-    map: roadTex,
-    roughness: 0.78,
-    metalness: 0.05,
-    clearcoat: 0.05,
-    clearcoatRoughness: 0.35,
+    map: roadPBR.map,
+    roughnessMap: roadPBR.roughnessMap,
+    bumpMap: roadPBR.bumpMap,
+    bumpScale: 0.045,
+    lightMap: roadPBR.lightMap,
+    lightMapIntensity: 0.85,
+    roughness: 0.95,
+    metalness: 0.06,
+    clearcoat: 0.08,
+    clearcoatRoughness: 0.28,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
@@ -356,14 +521,16 @@ export function buildWorld(
   groundGroup.add(postsInstanced);
 
   // Roadside Streetlights & Glowing Lamp Heads (for Night & Fog visibility)
-  const lampCount = 48;
-  const poleGeo = new THREE.CylinderGeometry(0.08, 0.11, 6.4, 8);
+  const lampCount = 52;
+  const poleGeo = new THREE.CylinderGeometry(0.07, 0.12, 6.4, 8);
+  const armGeo = new THREE.BoxGeometry(1.55, 0.1, 0.12);
+  const housingGeo = new THREE.BoxGeometry(0.76, 0.14, 0.44);
   const poleMat = new THREE.MeshStandardMaterial({
     color: 0x3f3f46,
-    metalness: 0.7,
-    roughness: 0.4,
+    metalness: 0.78,
+    roughness: 0.36,
   });
-  const bulbGeo = new THREE.BoxGeometry(0.65, 0.16, 0.35);
+  const bulbGeo = new THREE.BoxGeometry(0.62, 0.08, 0.32);
   const streetLampMat = new THREE.MeshStandardMaterial({
     color: 0xfef3c7,
     emissive: 0xfbbf24,
@@ -377,7 +544,21 @@ export function buildWorld(
     emissiveIntensity: 0.25,
     roughness: 0.2,
   });
-  disposables.push(poleGeo, poleMat, bulbGeo, streetLampMat, reflectorGeo, reflectorMat);
+  const catEyeGeo = new THREE.BoxGeometry(0.14, 0.04, 0.18);
+  const lightPoolGeo = new THREE.PlaneGeometry(14.5, 14.5);
+  lightPoolGeo.rotateX(-Math.PI / 2);
+  disposables.push(
+    poleGeo,
+    armGeo,
+    housingGeo,
+    poleMat,
+    bulbGeo,
+    streetLampMat,
+    reflectorGeo,
+    reflectorMat,
+    catEyeGeo,
+    lightPoolGeo
+  );
 
   // (Streetlights, buildings, trees & rocks are placed after branches, intersections & facilities
   // so every instance can be validated clear of all roadways, crossroads, forks & bays.)
@@ -417,6 +598,7 @@ export function buildWorld(
       emissiveMap: signTex,
       emissiveIntensity: 0.28,
     });
+    nightSignMats.push(frontMat);
     disposables.push(signTex, frontMat);
 
     const boardMats = [
@@ -569,18 +751,37 @@ export function buildWorld(
   });
 
   // ---------------------------------------------------------------------------
-  // BRIDGES (Drivable elevated water/canyon spans with railings & piers)
+  // BRIDGES (Drivable elevated water/canyon spans with procedural concrete PBR & planar water reflections)
   // ---------------------------------------------------------------------------
-  const concreteMat = new THREE.MeshStandardMaterial({ color: 0x9ca3af, roughness: 0.85 });
+  const concretePBR = createConcretePBRTextures(maxAnisotropy);
+  const concreteMat = new THREE.MeshStandardMaterial({
+    map: concretePBR.map,
+    bumpMap: concretePBR.bumpMap,
+    bumpScale: 0.06,
+    roughnessMap: concretePBR.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.05,
+  });
   const parapetGeo = new THREE.BoxGeometry(0.45, 0.95, 2.2);
   const pierGeo = new THREE.BoxGeometry(1.4, 14, 1.4);
   const riverMat = new THREE.MeshPhysicalMaterial({
     color: 0x0284c7,
-    roughness: 0.16,
-    metalness: 0.2,
-    clearcoat: 0.85,
+    roughness: 0.12,
+    metalness: 0.22,
+    clearcoat: 0.92,
+    transparent: !isSoftwareGl,
+    opacity: isSoftwareGl ? 1.0 : 0.62,
+    envMapIntensity: 1.35,
   });
-  disposables.push(concreteMat, parapetGeo, pierGeo, riverMat);
+  disposables.push(
+    concretePBR.map,
+    concretePBR.bumpMap,
+    concretePBR.roughnessMap,
+    concreteMat,
+    parapetGeo,
+    pierGeo,
+    riverMat
+  );
 
   (mapDef.bridges || []).forEach((bridge) => {
     const startIdx = Math.floor(bridge.startS * SAMPLE_COUNT);
@@ -608,13 +809,15 @@ export function buildWorld(
     if (bridge.overWater) {
       const midIdx = Math.floor(((bridge.startS + bridge.endS) * 0.5) * SAMPLE_COUNT) % SAMPLE_COUNT;
       const midSmp = samples[midIdx];
-      const waterGeo = new THREE.PlaneGeometry(160, 56);
-      waterGeo.rotateX(-Math.PI / 2);
-      disposables.push(waterGeo);
-      const river = new THREE.Mesh(waterGeo, riverMat);
-      river.position.set(midSmp.point.x, midSmp.point.y - 2.4, midSmp.point.z);
-      river.rotation.y = Math.atan2(-midSmp.tangent.x, -midSmp.tangent.z);
-      groundGroup.add(river);
+      addReflectiveWater(
+        160,
+        56,
+        midSmp.point.x,
+        midSmp.point.y - 2.4,
+        midSmp.point.z,
+        Math.atan2(-midSmp.tangent.x, -midSmp.tangent.z),
+        riverMat
+      );
     }
   });
 
@@ -650,6 +853,23 @@ export function buildWorld(
     const deck = new THREE.Mesh(deckGeo, deckMat);
     deck.position.set(0, ov.clearanceMeters, 0);
     ovGroup.add(deck);
+
+    // Baked ambient occlusion underpass shadow apron cast onto the road beneath flyover
+    const underAoGeo = new THREE.PlaneGeometry(roadWidth + 4.5, 16);
+    underAoGeo.rotateX(-Math.PI / 2);
+    const underAoMat = new THREE.MeshBasicMaterial({
+      map: underpassShadowTex,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const underAo = new THREE.Mesh(underAoGeo, underAoMat);
+    underAo.position.set(0, 0.045, 0);
+    ovGroup.add(underAo);
+    disposables.push(underAoGeo, underAoMat);
 
     [-4.65, 4.65].forEach((rz) => {
       const rail = new THREE.Mesh(railGeo, concreteMat);
@@ -848,13 +1068,15 @@ export function buildWorld(
 
     if (div.hasBridge) {
       const bMid = bSamples[Math.floor(BRANCH_SAMPLES * 0.5)];
-      const waterGeo = new THREE.PlaneGeometry(110, 42);
-      waterGeo.rotateX(-Math.PI / 2);
-      disposables.push(waterGeo);
-      const water = new THREE.Mesh(waterGeo, riverMat);
-      water.position.set(bMid.point.x, bMid.point.y - 2.2, bMid.point.z);
-      water.rotation.y = Math.atan2(-bMid.tangent.x, -bMid.tangent.z);
-      groundGroup.add(water);
+      addReflectiveWater(
+        110,
+        42,
+        bMid.point.x,
+        bMid.point.y - 2.2,
+        bMid.point.z,
+        Math.atan2(-bMid.tangent.x, -bMid.tangent.z),
+        riverMat
+      );
 
       for (let i = 20; i <= 70; i += 4) {
         const bs = bSamples[i];
@@ -1500,6 +1722,7 @@ export function buildWorld(
       emissiveMap: facSignTex,
       emissiveIntensity: 0.28,
     });
+    nightSignMats.push(facSignMat);
     disposables.push(signGeo, facSignTex, facSignMat);
 
     const signX = sideSign * (halfW + 1.9);
@@ -1562,9 +1785,17 @@ export function buildWorld(
       backWall.position.set(shX, 1.25, 0);
       const shRoof = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.14, 6.6), canopyRoofMat);
       shRoof.position.set(shX - sideSign * 0.9, 2.55, 0);
+      const shLightStrip = new THREE.Mesh(
+        new THREE.BoxGeometry(0.45, 0.08, 5.6),
+        busShelterLightMat
+      );
+      shLightStrip.position.set(shX - sideSign * 0.9, 2.45, 0);
       const bench = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.45, 4.2), woodMat);
       bench.position.set(shX - sideSign * 0.45, 0.25, 0);
-      fGroup.add(backWall, shRoof, bench);
+      const shPool = new THREE.Mesh(lightPoolGeo, lightPoolMat);
+      shPool.scale.set(0.65, 1, 0.85);
+      shPool.position.set(shX - sideSign * 1.1, 0.055, 0);
+      fGroup.add(backWall, shRoof, shLightStrip, bench, shPool);
 
       [-1.8, 0, 1.8].forEach((sz) => {
         const wp = facLocalToWorld(shX - sideSign * 0.35, sz);
@@ -1622,7 +1853,10 @@ export function buildWorld(
       canopy.position.set(cX, 4.6, 0);
       const glowTrim = new THREE.Mesh(new THREE.BoxGeometry(7.35, 0.18, 16.1), fuelGlowMat);
       glowTrim.position.set(cX, 4.35, 0);
-      fGroup.add(canopy, glowTrim);
+      const fuelPool = new THREE.Mesh(lightPoolGeo, lightPoolMat);
+      fuelPool.scale.set(1.25, 1, 1.55);
+      fuelPool.position.set(cX, 0.055, 0);
+      fGroup.add(canopy, glowTrim, fuelPool);
 
       [-5.5, 5.5].forEach((cz) => {
         const col = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.22, 4.5, 10), signMetalMat);
@@ -1665,7 +1899,15 @@ export function buildWorld(
       const rX = sideSign * (halfW + 10.6);
       const gazeboRoof = new THREE.Mesh(new THREE.BoxGeometry(5.2, 0.25, 10), woodMat);
       gazeboRoof.position.set(rX, 3.2, 0);
-      fGroup.add(gazeboRoof);
+      const gazeboLantern = new THREE.Mesh(
+        new THREE.BoxGeometry(0.65, 0.22, 0.65),
+        restLanternMat
+      );
+      gazeboLantern.position.set(rX, 2.98, 0);
+      const restPool = new THREE.Mesh(lightPoolGeo, lightPoolMat);
+      restPool.scale.set(0.9, 1, 1.15);
+      restPool.position.set(rX, 0.055, 0);
+      fGroup.add(gazeboRoof, gazeboLantern, restPool);
       [-4, 4].forEach((gz) => {
         const post = new THREE.Mesh(new THREE.BoxGeometry(0.24, 3.2, 0.24), woodMat);
         post.position.set(rX + sideSign * 1.6, 1.6, gz);
@@ -1782,23 +2024,31 @@ export function buildWorld(
     return isClearOfCrossAndBranches(x, z, extraMargin);
   };
 
-  // Roadside Streetlights & Reflectors (skip any spot overlapping crossroads/branches/facilities)
-  const validLamps: { basePos: THREE.Vector3; bulbPos: THREE.Vector3; rotY: number }[] = [];
+  // Roadside Streetlights (Multi-part GPU-instanced poles, arms, cobrahead housings, LED bulbs & baked light pools)
+  const validLamps: { basePos: THREE.Vector3; armPos: THREE.Vector3; bulbPos: THREE.Vector3; poolPos: THREE.Vector3; rotY: number; side: number }[] = [];
   for (let i = 0; i < lampCount; i++) {
     const sample = samples[Math.floor((i / lampCount) * SAMPLE_COUNT)];
     const side = i % 2 === 0 ? 1 : -1;
     const basePos = sample.point.clone().addScaledVector(sample.right, side * (halfW + 1.8));
     if (!isClearOfCrossAndBranches(basePos.x, basePos.z, 1.8)) continue;
-    const bulbPos = sample.point.clone().addScaledVector(sample.right, side * (halfW + 0.9));
+    const armPos = sample.point.clone().addScaledVector(sample.right, side * (halfW + 1.05));
+    const bulbPos = sample.point.clone().addScaledVector(sample.right, side * (halfW + 0.35));
+    const poolPos = sample.point.clone().addScaledVector(sample.right, side * (halfW * 0.42));
     validLamps.push({
       basePos,
+      armPos,
       bulbPos,
+      poolPos,
       rotY: Math.atan2(sample.tangent.x, sample.tangent.z),
+      side,
     });
   }
   if (validLamps.length > 0) {
     const lampPoles = new THREE.InstancedMesh(poleGeo, poleMat, validLamps.length);
+    const lampArms = new THREE.InstancedMesh(armGeo, poleMat, validLamps.length);
+    const lampHousings = new THREE.InstancedMesh(housingGeo, poleMat, validLamps.length);
     const lampBulbs = new THREE.InstancedMesh(bulbGeo, streetLampMat, validLamps.length);
+    const lampPools = new THREE.InstancedMesh(lightPoolGeo, lightPoolMat, validLamps.length);
     validLamps.forEach((lp, i) => {
       dummy.position.set(lp.basePos.x, lp.basePos.y + 3.1, lp.basePos.z);
       dummy.rotation.set(0, lp.rotY, 0);
@@ -1812,15 +2062,60 @@ export function buildWorld(
         label: 'Streetlight Pole',
         surface: 'metal',
       });
-      dummy.position.set(lp.bulbPos.x, lp.bulbPos.y + 6.2, lp.bulbPos.z);
+      dummy.position.set(lp.armPos.x, lp.armPos.y + 6.26, lp.armPos.z);
+      dummy.updateMatrix();
+      lampArms.setMatrixAt(i, dummy.matrix);
+      dummy.position.set(lp.bulbPos.x, lp.bulbPos.y + 6.24, lp.bulbPos.z);
+      dummy.updateMatrix();
+      lampHousings.setMatrixAt(i, dummy.matrix);
+      dummy.position.set(lp.bulbPos.x, lp.bulbPos.y + 6.14, lp.bulbPos.z);
       dummy.updateMatrix();
       lampBulbs.setMatrixAt(i, dummy.matrix);
+      dummy.position.set(lp.poolPos.x, lp.poolPos.y + 0.052, lp.poolPos.z);
+      dummy.updateMatrix();
+      lampPools.setMatrixAt(i, dummy.matrix);
     });
     lampPoles.instanceMatrix.needsUpdate = true;
+    lampArms.instanceMatrix.needsUpdate = true;
+    lampHousings.instanceMatrix.needsUpdate = true;
     lampBulbs.instanceMatrix.needsUpdate = true;
+    lampPools.instanceMatrix.needsUpdate = true;
     lampPoles.computeBoundingSphere();
+    lampArms.computeBoundingSphere();
+    lampHousings.computeBoundingSphere();
     lampBulbs.computeBoundingSphere();
-    groundGroup.add(lampPoles, lampBulbs);
+    lampPools.computeBoundingSphere();
+    groundGroup.add(lampPoles, lampArms, lampHousings, lampBulbs, lampPools);
+  }
+
+  // GPU-instanced emissive road cat's-eyes / reflective lane studs along centerline & shoulders
+  const catEyePositions: { x: number; y: number; z: number; rotY: number }[] = [];
+  const catStep = Math.max(2, Math.floor(SAMPLE_COUNT / 140));
+  for (let i = 0; i < SAMPLE_COUNT; i += catStep) {
+    const sample = samples[i];
+    const yaw = Math.atan2(sample.tangent.x, sample.tangent.z);
+    if (!isClearOfCrossAndBranches(sample.point.x, sample.point.z, 0.8)) continue;
+    [0, -halfW + 0.65, halfW - 0.65].forEach((lat) => {
+      catEyePositions.push({
+        x: sample.point.x + sample.right.x * lat,
+        y: sample.point.y + 0.042,
+        z: sample.point.z + sample.right.z * lat,
+        rotY: yaw,
+      });
+    });
+  }
+  if (catEyePositions.length > 0) {
+    const catEyes = new THREE.InstancedMesh(catEyeGeo, catEyeMat, catEyePositions.length);
+    catEyePositions.forEach((ce, idx) => {
+      dummy.position.set(ce.x, ce.y, ce.z);
+      dummy.rotation.set(0, ce.rotY, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      catEyes.setMatrixAt(idx, dummy.matrix);
+    });
+    catEyes.instanceMatrix.needsUpdate = true;
+    catEyes.computeBoundingSphere();
+    groundGroup.add(catEyes);
   }
 
   const validReflectors: { pos: THREE.Vector3; rotY: number }[] = [];
@@ -1846,7 +2141,7 @@ export function buildWorld(
     groundGroup.add(reflectors);
   }
 
-  // Environment Scenery: City Buildings inside City Zones + Trees/Rocks outside
+  // Environment Scenery: Multi-part Procedural City Buildings + Multi-tier Pine Trees + Sculpted Rocks
   const citySamples = samples.filter((_, idx) => {
     const z = getZoneAtS(mapDef.zones, idx / SAMPLE_COUNT);
     return mapDef.id === 'medium' || (z !== null && (z.kind === 'city_25' || z.kind === 'city_50'));
@@ -1855,6 +2150,19 @@ export function buildWorld(
     const z = getZoneAtS(mapDef.zones, idx / SAMPLE_COUNT);
     return mapDef.id !== 'medium' && (!z || z.kind === 'highway');
   });
+
+  // Track building facade material so nightfall switches lit interior windows ON
+  const facadePBR = createBuildingFacadeTextures(maxAnisotropy);
+  const bldgMat = new THREE.MeshStandardMaterial({
+    map: facadePBR.map,
+    emissive: 0xffffff,
+    emissiveMap: facadePBR.emissiveMap,
+    emissiveIntensity: 0.08,
+    roughnessMap: facadePBR.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.32,
+  });
+  disposables.push(facadePBR.map, facadePBR.emissiveMap, facadePBR.roughnessMap, bldgMat);
 
   if (citySamples.length > 0) {
     const step = Math.max(1, Math.floor(citySamples.length / 46));
@@ -1871,13 +2179,15 @@ export function buildWorld(
       d: number;
       hue: number;
       lum: number;
+      trimColor: number;
     }[] = [];
 
+    const trimPalette = [0x38bdf8, 0xf59e0b, 0x22d3ee, 0xf43f5e, 0xa855f7];
     chosen.forEach((sample, i) => {
       [-1, 1].forEach((side, sIdx) => {
         const dist = halfW + 14 + ((i * 5 + sIdx * 7) % 14);
         const pos = sample.point.clone().addScaledVector(sample.right, side * dist);
-        const h = 11 + ((i * 11 + sIdx * 9) % 24);
+        const h = 12 + ((i * 11 + sIdx * 9) % 26);
         const w = 9 + ((i * 5 + sIdx * 3) % 8);
         const d = 10 + ((i * 3) % 7);
         const clearance = Math.hypot(w, d) * 0.52 + 2.8;
@@ -1889,40 +2199,72 @@ export function buildWorld(
           h,
           d,
           hue: 0.58 + ((i + sIdx) % 3) * 0.04,
-          lum: 0.24 + ((i + sIdx) % 4) * 0.06,
+          lum: 0.62 + ((i + sIdx) % 4) * 0.08,
+          trimColor: trimPalette[(i + sIdx) % trimPalette.length],
         });
       });
     });
 
     if (validBuildings.length > 0) {
       const bldgGeo = new THREE.BoxGeometry(1, 1, 1);
-      const bldgMat = new THREE.MeshStandardMaterial({
-        color: mapDef.id === 'medium' ? 0x334155 : 0x475569,
-        roughness: 0.55,
+      const penthouseGeo = new THREE.BoxGeometry(0.66, 0.2, 0.66);
+      const hvacGeo = new THREE.BoxGeometry(0.24, 0.12, 0.22);
+      const trimGeo = new THREE.BoxGeometry(1.03, 0.035, 1.03);
+      const penthouseMat = new THREE.MeshStandardMaterial({
+        color: 0x334155,
+        roughness: 0.72,
         metalness: 0.35,
       });
-      disposables.push(bldgGeo, bldgMat);
+      disposables.push(bldgGeo, penthouseGeo, hvacGeo, trimGeo, penthouseMat);
+
       const bldgMesh = new THREE.InstancedMesh(bldgGeo, bldgMat, validBuildings.length);
+      const penthouseMesh = new THREE.InstancedMesh(penthouseGeo, penthouseMat, validBuildings.length);
+      const hvacMesh = new THREE.InstancedMesh(hvacGeo, poleMat, validBuildings.length);
+      const trimMesh = new THREE.InstancedMesh(trimGeo, bldgTrimMat, validBuildings.length);
       const bldgColor = new THREE.Color();
+      const trimCol = new THREE.Color();
 
       validBuildings.forEach((b, bIdx) => {
+        // Main tower facade body
         dummy.position.set(b.pos.x, b.pos.y + b.h / 2 - 0.5, b.pos.z);
         dummy.rotation.set(0, b.rotY, 0);
         dummy.scale.set(b.w, b.h, b.d);
         dummy.updateMatrix();
         bldgMesh.setMatrixAt(bIdx, dummy.matrix);
-        bldgColor.setHSL(b.hue, 0.14, b.lum);
+        bldgColor.setHSL(b.hue, 0.12, b.lum);
         bldgMesh.setColorAt(bIdx, bldgColor);
+
+        // Setback rooftop penthouse tier
+        dummy.position.set(b.pos.x, b.pos.y + b.h - 0.5 + b.h * 0.08, b.pos.z);
+        dummy.scale.set(b.w, b.h * 0.85, b.d);
+        dummy.updateMatrix();
+        penthouseMesh.setMatrixAt(bIdx, dummy.matrix);
+
+        // Rooftop mechanical HVAC unit
+        dummy.position.set(b.pos.x, b.pos.y + b.h - 0.5 + b.h * 0.21, b.pos.z);
+        dummy.scale.set(b.w * 0.8, 12, b.d * 0.8);
+        dummy.updateMatrix();
+        hvacMesh.setMatrixAt(bIdx, dummy.matrix);
+
+        // Illuminated roofline cornice strip (glows at night with bloom!)
+        dummy.position.set(b.pos.x, b.pos.y + b.h - 0.9, b.pos.z);
+        dummy.scale.set(b.w, 12, b.d);
+        dummy.updateMatrix();
+        trimMesh.setMatrixAt(bIdx, dummy.matrix);
+        trimCol.setHex(b.trimColor);
+        trimMesh.setColorAt(bIdx, trimCol);
       });
-      bldgMesh.instanceMatrix.needsUpdate = true;
-      if (bldgMesh.instanceColor) bldgMesh.instanceColor.needsUpdate = true;
-      bldgMesh.computeBoundingSphere();
-      groundGroup.add(bldgMesh);
+      [bldgMesh, penthouseMesh, hvacMesh, trimMesh].forEach((m) => {
+        m.instanceMatrix.needsUpdate = true;
+        if (m.instanceColor) m.instanceColor.needsUpdate = true;
+        m.computeBoundingSphere();
+        groundGroup.add(m);
+      });
     }
   }
 
   if (scenicSamples.length > 0) {
-    // Composite Pine / Cypress Trees (Trunks + Foliage Cones) strictly clear of all roads
+    // Composite Multi-Tier Pine / Cypress Trees (Trunk + 3 Stacked Tapered Foliage Cones)
     const treeAttempts = Math.min(180, scenicSamples.length);
     const validTrees: { pos: THREE.Vector3; sc: number; rotY: number; idx: number }[] = [];
 
@@ -1938,21 +2280,25 @@ export function buildWorld(
     }
 
     if (validTrees.length > 0) {
-      const trunkGeo = new THREE.CylinderGeometry(0.28, 0.42, 3.2, 8);
+      const trunkGeo = new THREE.CylinderGeometry(0.24, 0.44, 3.4, 8);
       const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c4033, roughness: 0.92 });
-      const canopyGeo = new THREE.ConeGeometry(2.4, 6.8, 9);
+      const canopyLowGeo = new THREE.ConeGeometry(2.6, 4.2, 9);
+      const canopyMidGeo = new THREE.ConeGeometry(2.05, 3.8, 9);
+      const canopyTopGeo = new THREE.ConeGeometry(1.35, 3.2, 9);
       const canopyMat = new THREE.MeshStandardMaterial({
         color: mapDef.id === 'hard' ? 0x1e3a2f : 0x15803d,
-        roughness: 0.85,
+        roughness: 0.86,
       });
-      disposables.push(trunkGeo, trunkMat, canopyGeo, canopyMat);
+      disposables.push(trunkGeo, trunkMat, canopyLowGeo, canopyMidGeo, canopyTopGeo, canopyMat);
 
       const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, validTrees.length);
-      const canopies = new THREE.InstancedMesh(canopyGeo, canopyMat, validTrees.length);
+      const canopyLow = new THREE.InstancedMesh(canopyLowGeo, canopyMat, validTrees.length);
+      const canopyMid = new THREE.InstancedMesh(canopyMidGeo, canopyMat, validTrees.length);
+      const canopyTop = new THREE.InstancedMesh(canopyTopGeo, canopyMat, validTrees.length);
       const tint = new THREE.Color();
 
       validTrees.forEach((tr, i) => {
-        dummy.position.set(tr.pos.x, tr.pos.y + 1.4 * tr.sc, tr.pos.z);
+        dummy.position.set(tr.pos.x, tr.pos.y + 1.45 * tr.sc, tr.pos.z);
         dummy.rotation.set(0, tr.rotY, 0);
         dummy.scale.set(tr.sc, tr.sc, tr.sc);
         dummy.updateMatrix();
@@ -1965,26 +2311,40 @@ export function buildWorld(
           surface: 'hard',
         });
 
-        dummy.position.set(tr.pos.x, tr.pos.y + 5.2 * tr.sc, tr.pos.z);
+        dummy.position.set(tr.pos.x, tr.pos.y + 4.1 * tr.sc, tr.pos.z);
         dummy.updateMatrix();
-        canopies.setMatrixAt(i, dummy.matrix);
+        canopyLow.setMatrixAt(i, dummy.matrix);
+
+        dummy.position.set(tr.pos.x, tr.pos.y + 6.0 * tr.sc, tr.pos.z);
+        dummy.rotation.set(0, tr.rotY + 0.35, 0);
+        dummy.updateMatrix();
+        canopyMid.setMatrixAt(i, dummy.matrix);
+
+        dummy.position.set(tr.pos.x, tr.pos.y + 7.75 * tr.sc, tr.pos.z);
+        dummy.rotation.set(0, tr.rotY + 0.7, 0);
+        dummy.updateMatrix();
+        canopyTop.setMatrixAt(i, dummy.matrix);
 
         if (mapDef.id === 'hard') {
           tint.setHSL(0.42, 0.28, 0.22 + (tr.idx % 5) * 0.05);
         } else {
           tint.setHSL(0.32, 0.55, 0.26 + (tr.idx % 5) * 0.04);
         }
-        canopies.setColorAt(i, tint);
+        canopyLow.setColorAt(i, tint);
+        tint.offsetHSL(0.01, 0.03, 0.04);
+        canopyMid.setColorAt(i, tint);
+        tint.offsetHSL(0.01, 0.04, 0.05);
+        canopyTop.setColorAt(i, tint);
       });
-      trunks.instanceMatrix.needsUpdate = true;
-      canopies.instanceMatrix.needsUpdate = true;
-      if (canopies.instanceColor) canopies.instanceColor.needsUpdate = true;
-      trunks.computeBoundingSphere();
-      canopies.computeBoundingSphere();
-      groundGroup.add(trunks, canopies);
+      [trunks, canopyLow, canopyMid, canopyTop].forEach((m) => {
+        m.instanceMatrix.needsUpdate = true;
+        if (m.instanceColor) m.instanceColor.needsUpdate = true;
+        m.computeBoundingSphere();
+        groundGroup.add(m);
+      });
     }
 
-    // Scenic Rocks / Boulders strictly clear of all roads
+    // Scenic Sculpted Rock Boulder Clusters strictly clear of all roads
     const rockAttempts = Math.min(64, scenicSamples.length);
     const validRocks: {
       pos: THREE.Vector3;
@@ -2008,21 +2368,28 @@ export function buildWorld(
       validRocks.push({ pos, rx: i * 0.3, rz: i * 0.9, sx, sy });
     }
     if (validRocks.length > 0) {
-      const rockGeo = new THREE.DodecahedronGeometry(2.6, 0);
+      const rockGeo = new THREE.DodecahedronGeometry(2.6, 1);
       const rockMat = new THREE.MeshStandardMaterial({
         color: mapDef.id === 'hard' ? 0x64748b : 0x78716c,
-        roughness: 0.9,
+        map: concretePBR.map,
+        bumpMap: concretePBR.bumpMap,
+        bumpScale: 0.14,
+        roughness: 0.92,
       });
       disposables.push(rockGeo, rockMat);
       const rocks = new THREE.InstancedMesh(rockGeo, rockMat, validRocks.length);
+      const rTint = new THREE.Color();
       validRocks.forEach((rk, i) => {
         dummy.position.set(rk.pos.x, rk.pos.y + rk.sy * 0.8, rk.pos.z);
         dummy.rotation.set(rk.rx, rk.rz, 0);
         dummy.scale.set(rk.sx, rk.sy, 1.4);
         dummy.updateMatrix();
         rocks.setMatrixAt(i, dummy.matrix);
+        rTint.setHSL(0.58, 0.05, 0.42 + (i % 4) * 0.06);
+        rocks.setColorAt(i, rTint);
       });
       rocks.instanceMatrix.needsUpdate = true;
+      if (rocks.instanceColor) rocks.instanceColor.needsUpdate = true;
       rocks.computeBoundingSphere();
       groundGroup.add(rocks);
     }
@@ -2323,52 +2690,164 @@ export function buildWorld(
 
     const bgColor = new THREE.Color(skyHex);
     targetScene.background = bgColor;
-    targetScene.fog = new THREE.FogExp2(skyHex, wInfo.fogDensity);
+    // Exponential atmospheric fog tuned per weather
+    const fogDensity =
+      weather === 'night'
+        ? Math.max(wInfo.fogDensity, 0.0052)
+        : weather === 'rain'
+          ? Math.max(wInfo.fogDensity, 0.0064)
+          : weather === 'fog'
+            ? Math.max(wInfo.fogDensity, 0.0175)
+            : weather === 'snow'
+              ? Math.max(wInfo.fogDensity, 0.0085)
+              : Math.max(wInfo.fogDensity, 0.0022);
+    targetScene.fog = new THREE.FogExp2(skyHex, fogDensity);
+
+    let wetOpacity = 0.0;
 
     if (weather === 'clear') {
-      sunLight.intensity = 2.1;
+      sunLight.intensity = 2.15;
       sunLight.color.setHex(0xfffbeb);
-      hemiLight.intensity = 0.85;
-      roadMaterial.roughness = 0.82;
-      roadMaterial.clearcoat = 0.04;
+      hemiLight.intensity = 0.88;
+      roadMaterial.roughness = 0.96;
+      roadMaterial.clearcoat = 0.06;
+      roadMaterial.lightMapIntensity = 0.9;
       streetLampMat.emissiveIntensity = 0.1;
-      reflectorMat.emissiveIntensity = 0.2;
+      reflectorMat.emissiveIntensity = 0.25;
+      catEyeMat.emissiveIntensity = 0.3;
+      lightPoolMat.opacity = 0.0;
+      bldgMat.emissiveIntensity = 0.06;
+      bldgTrimMat.emissiveIntensity = 0.08;
+      fuelGlowMat.emissiveIntensity = 0.9;
+      busShelterLightMat.emissiveIntensity = 0.1;
+      restLanternMat.emissiveIntensity = 0.08;
+      nightSignMats.forEach((m) => (m.emissiveIntensity = 0.18));
+      traffic.forEach((t) => {
+        t.rig.headMat.emissiveIntensity = 0.95;
+        t.rig.brakeMat.emissiveIntensity = 0.7;
+      });
     } else if (weather === 'night') {
-      sunLight.intensity = 0.22;
+      sunLight.intensity = 0.24;
       sunLight.color.setHex(0x93c5fd);
-      hemiLight.intensity = 0.22;
-      roadMaterial.roughness = 0.45;
-      roadMaterial.clearcoat = 0.28;
-      streetLampMat.emissiveIntensity = 3.2;
-      reflectorMat.emissiveIntensity = 2.6;
+      hemiLight.intensity = 0.28;
+      roadMaterial.roughness = 0.56;
+      roadMaterial.clearcoat = 0.36;
+      roadMaterial.lightMapIntensity = 1.25;
+      streetLampMat.emissiveIntensity = 4.2;
+      reflectorMat.emissiveIntensity = 3.2;
+      catEyeMat.emissiveIntensity = 3.4;
+      lightPoolMat.opacity = 0.55;
+      bldgMat.emissiveIntensity = 1.85;
+      bldgTrimMat.emissiveIntensity = 2.8;
+      fuelGlowMat.emissiveIntensity = 3.0;
+      busShelterLightMat.emissiveIntensity = 2.6;
+      restLanternMat.emissiveIntensity = 2.9;
+      nightSignMats.forEach((m) => (m.emissiveIntensity = 1.35));
+      traffic.forEach((t) => {
+        t.rig.headMat.emissiveIntensity = 4.2;
+        t.rig.brakeMat.emissiveIntensity = 2.4;
+      });
+      wetOpacity = 0.16;
     } else if (weather === 'rain') {
       sunLight.intensity = 0.85;
       sunLight.color.setHex(0xcbd5e1);
       hemiLight.intensity = 0.65;
-      roadMaterial.roughness = 0.24;
-      roadMaterial.clearcoat = 0.72;
-      streetLampMat.emissiveIntensity = 1.6;
-      reflectorMat.emissiveIntensity = 1.4;
+      roadMaterial.roughness = 0.28;
+      roadMaterial.clearcoat = 0.85;
+      roadMaterial.lightMapIntensity = 0.95;
+      streetLampMat.emissiveIntensity = 2.4;
+      reflectorMat.emissiveIntensity = 2.0;
+      catEyeMat.emissiveIntensity = 2.2;
+      lightPoolMat.opacity = 0.32;
+      bldgMat.emissiveIntensity = 0.85;
+      bldgTrimMat.emissiveIntensity = 1.4;
+      fuelGlowMat.emissiveIntensity = 2.2;
+      busShelterLightMat.emissiveIntensity = 1.6;
+      restLanternMat.emissiveIntensity = 1.5;
+      nightSignMats.forEach((m) => (m.emissiveIntensity = 0.72));
+      traffic.forEach((t) => {
+        t.rig.headMat.emissiveIntensity = 3.0;
+        t.rig.brakeMat.emissiveIntensity = 1.8;
+      });
+      wetOpacity = 0.26;
     } else if (weather === 'fog') {
       sunLight.intensity = 0.75;
       sunLight.color.setHex(0xe2e8f0);
-      hemiLight.intensity = 0.65;
-      roadMaterial.roughness = 0.56;
-      roadMaterial.clearcoat = 0.22;
-      streetLampMat.emissiveIntensity = 2.8;
-      reflectorMat.emissiveIntensity = 2.4;
+      hemiLight.intensity = 0.68;
+      roadMaterial.roughness = 0.68;
+      roadMaterial.clearcoat = 0.25;
+      roadMaterial.lightMapIntensity = 0.9;
+      streetLampMat.emissiveIntensity = 3.4;
+      reflectorMat.emissiveIntensity = 2.8;
+      catEyeMat.emissiveIntensity = 2.9;
+      lightPoolMat.opacity = 0.36;
+      bldgMat.emissiveIntensity = 0.95;
+      bldgTrimMat.emissiveIntensity = 1.3;
+      fuelGlowMat.emissiveIntensity = 2.4;
+      busShelterLightMat.emissiveIntensity = 1.8;
+      restLanternMat.emissiveIntensity = 1.8;
+      nightSignMats.forEach((m) => (m.emissiveIntensity = 0.85));
+      traffic.forEach((t) => {
+        t.rig.headMat.emissiveIntensity = 3.2;
+        t.rig.brakeMat.emissiveIntensity = 1.9;
+      });
+      wetOpacity = 0.1;
     } else {
-      sunLight.intensity = 1.1;
+      sunLight.intensity = 1.15;
       sunLight.color.setHex(0xe0f2fe);
-      hemiLight.intensity = 0.82;
-      roadMaterial.roughness = 0.42;
-      roadMaterial.clearcoat = 0.35;
-      streetLampMat.emissiveIntensity = 1.2;
-      reflectorMat.emissiveIntensity = 1.2;
+      hemiLight.intensity = 0.86;
+      roadMaterial.roughness = 0.52;
+      roadMaterial.clearcoat = 0.38;
+      roadMaterial.lightMapIntensity = 0.95;
+      streetLampMat.emissiveIntensity = 1.6;
+      reflectorMat.emissiveIntensity = 1.5;
+      catEyeMat.emissiveIntensity = 1.7;
+      lightPoolMat.opacity = 0.18;
+      bldgMat.emissiveIntensity = 0.55;
+      bldgTrimMat.emissiveIntensity = 0.9;
+      fuelGlowMat.emissiveIntensity = 1.8;
+      busShelterLightMat.emissiveIntensity = 1.2;
+      restLanternMat.emissiveIntensity = 1.1;
+      nightSignMats.forEach((m) => (m.emissiveIntensity = 0.52));
+      traffic.forEach((t) => {
+        t.rig.headMat.emissiveIntensity = 2.2;
+        t.rig.brakeMat.emissiveIntensity = 1.4;
+      });
+      wetOpacity = 0.08;
+    }
+
+    if (wetRoadReflector) {
+      const rMat = wetRoadReflector.material as THREE.ShaderMaterial;
+      rMat.uniforms.uWetOpacity.value = wetOpacity;
+      wetRoadReflector.visible = wetOpacity > 0.01;
     }
 
     rainPoints.visible = weather === 'rain';
     snowPoints.visible = weather === 'snow';
+  };
+
+  const updateReflections = (
+    weather: WeatherType,
+    roadX: number,
+    roadY: number,
+    roadZ: number,
+    tangentX: number,
+    tangentZ: number
+  ) => {
+    if (!wetRoadReflector) return;
+    const active = weather === 'rain' || weather === 'night' || weather === 'fog' || weather === 'snow';
+    wetRoadReflector.visible = active;
+    if (active) {
+      // Align planar wet-asphalt reflection strictly along the road corridor ahead of the car
+      const yaw = Math.atan2(-tangentX, -tangentZ);
+      wetRoadReflector.position.set(
+        roadX + tangentX * 42,
+        roadY + 0.036,
+        roadZ + tangentZ * 42
+      );
+      wetRoadReflector.rotation.order = 'YXZ';
+      wetRoadReflector.rotation.set(-Math.PI / 2, yaw, 0);
+    }
   };
 
   const updateWeatherParticles = (
@@ -3603,10 +4082,19 @@ export function buildWorld(
     getClosestSample,
     applyWeather,
     updateWeatherParticles,
+    updateReflections,
     updateTraffic,
     resetActors,
     triggerPlayerHorn,
     dispose: () => {
+      waterReflectors.forEach((r) => {
+        r.dispose();
+        (r.material as THREE.Material).dispose();
+      });
+      if (wetRoadReflector) {
+        wetRoadReflector.dispose();
+        (wetRoadReflector.material as THREE.Material).dispose();
+      }
       disposables.forEach((d) => d.dispose());
       scene.remove(groundGroup);
       scene.remove(rainPoints);

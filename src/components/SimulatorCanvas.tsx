@@ -17,6 +17,10 @@ import {
   VehiclePhysicsState,
 } from '../sim/physics';
 import { CHASSIS_SPECS, MAP_DEFINITIONS } from '../sim/constants';
+import {
+  createPostProcessingPipeline,
+  PostProcessingPipeline,
+} from '../sim/postProcessing';
 import { buildWorld, getZoneAtS, WorldContext } from '../sim/worldBuilder';
 import {
   AccidentCategory,
@@ -202,6 +206,7 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
     hemiLight: THREE.HemisphereLight;
     world: WorldContext | null;
     carRig: PlayerCarRig | null;
+    postProcess: PostProcessingPipeline | null;
     physics: VehiclePhysicsState;
     isSoftwareGl: boolean;
     maxAnisotropy: number;
@@ -366,7 +371,7 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
     const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
 
     const initialMap = MAP_DEFINITIONS[mapIdRef.current];
-    const world = buildWorld(scene, initialMap, maxAnisotropy);
+    const world = buildWorld(scene, initialMap, maxAnisotropy, isSoftwareGl);
     const startSample = world.samples[0];
     const startYaw = Math.atan2(-startSample.tangent.x, -startSample.tangent.z);
     const physics = createInitialPhysicsState(
@@ -382,6 +387,19 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
     const carRig = buildPlayerCar(carConfigRef.current, isSoftwareGl);
     scene.add(carRig.root);
     world.applyWeather(weatherRef.current, scene, sunLight, hemiLight, initialMap);
+    world.updateReflections(
+      weatherRef.current,
+      startSample.point.x,
+      startSample.point.y,
+      startSample.point.z,
+      startSample.tangent.x,
+      startSample.tangent.z
+    );
+
+    // Post-processing (UnrealBloomPass, speed motion blur, weather color grade, ACES OutputPass) on GPU
+    const postProcess = !isSoftwareGl
+      ? createPostProcessingPipeline(renderer, scene, camera, w0, h0)
+      : null;
 
     sceneRefs.current = {
       scene,
@@ -401,6 +419,7 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
       hemiLight,
       world,
       carRig,
+      postProcess,
       physics,
       isSoftwareGl,
       maxAnisotropy,
@@ -548,6 +567,11 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
       sceneRefs.current.camera.aspect = w / h;
       sceneRefs.current.camera.updateProjectionMatrix();
       sceneRefs.current.renderer.setSize(w, h);
+      sceneRefs.current.postProcess?.setSize(
+        w,
+        h,
+        sceneRefs.current.renderer.getPixelRatio()
+      );
       positionMirrorQuads(w, h);
     };
     window.addEventListener('resize', handleResize);
@@ -1227,6 +1251,14 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
             physics.z,
             rawDt
           );
+          world.updateReflections(
+            weatherRef.current,
+            closest.sample.point.x,
+            closest.sample.point.y,
+            closest.sample.point.z,
+            closest.sample.tangent.x,
+            closest.sample.tangent.z
+          );
 
           taskAccumulator += rawDt;
           hudAccumulator += rawDt;
@@ -1445,7 +1477,12 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
         }
 
         renderer.setRenderTarget(null);
-        renderer.render(scene, camera);
+        if (refs.postProcess) {
+          refs.postProcess.update(weatherRef.current, speedKmh, rawDt);
+          refs.postProcess.render();
+        } else {
+          renderer.render(scene, camera);
+        }
 
         if (showMirrors) {
           const prevAutoClear = renderer.autoClear;
@@ -1476,6 +1513,7 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
       rearRT.dispose();
       leftRT.dispose();
       rightRT.dispose();
+      sceneRefs.current?.postProcess?.dispose();
       sceneRefs.current?.carRig?.dispose();
       sceneRefs.current?.world?.dispose();
       renderer.dispose();
@@ -1514,7 +1552,7 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
       refs.world.dispose();
     }
     const mapDef = MAP_DEFINITIONS[mapId];
-    const nextWorld = buildWorld(refs.scene, mapDef, refs.maxAnisotropy);
+    const nextWorld = buildWorld(refs.scene, mapDef, refs.maxAnisotropy, refs.isSoftwareGl);
     refs.world = nextWorld;
 
     const s0 = nextWorld.samples[0];
@@ -1532,6 +1570,14 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
     lastAccelTapMsRef.current = 0;
     justDoubleTappedRef.current = false;
     nextWorld.applyWeather(weather, refs.scene, refs.sunLight, refs.hemiLight, mapDef);
+    nextWorld.updateReflections(
+      weather,
+      s0.point.x,
+      s0.point.y,
+      s0.point.z,
+      s0.tangent.x,
+      s0.tangent.z
+    );
   }, [mapId]);
 
   // Update Weather dynamically (lights auto-engage for Night, while Rain/Snow/Fog test proper tool use!)
@@ -1540,6 +1586,15 @@ export const SimulatorCanvas: React.FC<SimulatorCanvasProps> = ({
     if (!refs || !refs.world) return;
     const mapDef = MAP_DEFINITIONS[mapId];
     refs.world.applyWeather(weather, refs.scene, refs.sunLight, refs.hemiLight, mapDef);
+    const closest = refs.world.getClosestSample(refs.physics.x, refs.physics.z);
+    refs.world.updateReflections(
+      weather,
+      closest.sample.point.x,
+      closest.sample.point.y,
+      closest.sample.point.z,
+      closest.sample.tangent.x,
+      closest.sample.tangent.z
+    );
     if (weather === 'night') {
       refs.physics.headlightMode = 'high';
     }

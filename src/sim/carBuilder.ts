@@ -44,6 +44,7 @@ export interface TrafficCarRig {
   root: THREE.Group;
   wheels: THREE.Object3D[];
   brakeMat: THREE.MeshStandardMaterial;
+  headMat: THREE.MeshStandardMaterial;
 }
 
 export interface CyclistRig {
@@ -1503,7 +1504,7 @@ export function buildTrafficCar(
     wheels.push(wg);
   });
 
-  return { root, wheels, brakeMat };
+  return { root, wheels, brakeMat, headMat: hlMat };
 }
 
 const HUMAN_SKIN_PALETTE = [0xf2c5a6, 0xe0a980, 0xc68652, 0x8d5524, 0x5d371a];
